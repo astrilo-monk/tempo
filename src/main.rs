@@ -3,6 +3,7 @@
 mod alert;
 mod db;
 mod settings;
+mod ui;
 mod util;
 
 use eframe::egui;
