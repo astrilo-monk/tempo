@@ -2,6 +2,7 @@
 
 mod db;
 mod settings;
+mod util;
 
 use eframe::egui;
 
