@@ -1,0 +1,144 @@
+use crate::db::Db;
+use crate::pomodoro::Pomodoro;
+use crate::settings::Settings;
+use crate::{alert, ui};
+use eframe::egui::{self, Color32};
+use std::time::{Duration, Instant};
+
+/// What the tools need from the app while ticking or drawing.
+pub struct Env<'a> {
+    pub db: &'a Db,
+    pub settings: &'a Settings,
+    pub notices: &'a mut Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Pomodoro,
+}
+
+pub struct App {
+    db: Db,
+    settings: Settings,
+    tab: Tab,
+    pomodoro: Pomodoro,
+    banner: Option<(String, Instant)>,
+    themed: Option<bool>,
+}
+
+impl App {
+    pub fn new(db: Db) -> Self {
+        let settings = Settings::load(&db);
+        let pomodoro = Pomodoro::new(&settings);
+        Self {
+            db,
+            settings,
+            tab: Tab::Pomodoro,
+            pomodoro,
+            banner: None,
+            themed: None,
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.themed == Some(self.settings.dark_mode) {
+            return;
+        }
+        let mut visuals = if self.settings.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.selection.bg_fill = ui::ACCENT;
+        visuals.selection.stroke.color = Color32::WHITE;
+        ctx.set_visuals(visuals);
+        ctx.global_style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        });
+        self.themed = Some(self.settings.dark_mode);
+    }
+
+
+    fn any_running(&self) -> bool {
+        self.pomodoro.running()
+    }
+}
+
+impl eframe::App for App {
+    // Runs every frame even when the window is minimised, so timers keep time.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut notices = Vec::new();
+        {
+            let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
+            self.pomodoro.tick(&mut env);
+        }
+        if !notices.is_empty() {
+            if self.settings.sound {
+                alert::chime();
+            }
+            alert::attention(ctx);
+            self.banner = Some((notices.join("  "), Instant::now()));
+        }
+        if self.any_running() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+
+        if let Some((_, at)) = &self.banner {
+            if at.elapsed() > Duration::from_secs(60) {
+                self.banner = None;
+            }
+        }
+
+        egui::Panel::left("nav").exact_size(150.0).resizable(false).show(ui, |ui| {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Tempo").size(18.0));
+            ui.add_space(10.0);
+            for (tab, name) in [
+                (Tab::Pomodoro, "Pomodoro"),
+            ] {
+                if ui.add_sized([ui.available_width(), 32.0], egui::Button::selectable(self.tab == tab, name)).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some((msg, _)) = self.banner.clone() {
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(egui::Stroke::new(1.0, ui::ACCENT))
+                    .corner_radius(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(msg);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Dismiss").clicked() {
+                                    self.banner = None;
+                                }
+                            });
+                        });
+                    });
+            }
+
+            let mut notices = Vec::new();
+            {
+                let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
+                match self.tab {
+                    Tab::Pomodoro => self.pomodoro.ui(ui, &mut env),
+                }
+            }
+            if !notices.is_empty() {
+                self.banner = Some((notices.join("  "), Instant::now()));
+            }
+        });
+    }
+}

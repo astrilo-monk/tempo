@@ -1,25 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alert;
+mod app;
 mod db;
+mod pomodoro;
 mod settings;
 mod ui;
 mod util;
 
-use eframe::egui;
-
-struct Placeholder;
-
-impl eframe::App for Placeholder {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.label("Tempo");
-    }
-}
-
 fn main() -> eframe::Result {
+    let db = match db::Db::open() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Couldn't open the database: {e}");
+            std::process::exit(1);
+        }
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Tempo").with_inner_size([940.0, 640.0]),
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Tempo")
+            .with_inner_size([940.0, 640.0])
+            .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native("Tempo", options, Box::new(|_cc| Ok(Box::new(Placeholder))))
+    eframe::run_native(
+        "Tempo",
+        options,
+        Box::new(|_cc| Ok(Box::new(app::App::new(db)))),
+    )
 }
