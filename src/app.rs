@@ -1,6 +1,7 @@
 use crate::db::Db;
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
+use crate::timer::Timers;
 use crate::{alert, ui};
 use eframe::egui::{self, Color32};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ pub struct Env<'a> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Timer,
     Pomodoro,
 }
 
@@ -21,6 +23,7 @@ pub struct App {
     db: Db,
     settings: Settings,
     tab: Tab,
+    timers: Timers,
     pomodoro: Pomodoro,
     banner: Option<(String, Instant)>,
     themed: Option<bool>,
@@ -34,6 +37,7 @@ impl App {
             db,
             settings,
             tab: Tab::Pomodoro,
+            timers: Timers::default(),
             pomodoro,
             banner: None,
             themed: None,
@@ -61,7 +65,7 @@ impl App {
 
 
     fn any_running(&self) -> bool {
-        self.pomodoro.running()
+        self.timers.any_running() || self.pomodoro.running()
     }
 }
 
@@ -72,6 +76,7 @@ impl eframe::App for App {
         {
             let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
             self.pomodoro.tick(&mut env);
+            self.timers.tick(&mut env);
         }
         if !notices.is_empty() {
             if self.settings.sound {
@@ -102,6 +107,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("Tempo").size(18.0));
             ui.add_space(10.0);
             for (tab, name) in [
+                (Tab::Timer, "Timer"),
                 (Tab::Pomodoro, "Pomodoro"),
             ] {
                 if ui.add_sized([ui.available_width(), 32.0], egui::Button::selectable(self.tab == tab, name)).clicked() {
@@ -133,6 +139,7 @@ impl eframe::App for App {
             {
                 let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
                 match self.tab {
+                    Tab::Timer => self.timers.ui(ui, &mut env),
                     Tab::Pomodoro => self.pomodoro.ui(ui, &mut env),
                 }
             }

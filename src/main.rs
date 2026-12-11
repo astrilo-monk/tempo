@@ -5,6 +5,7 @@ mod app;
 mod db;
 mod pomodoro;
 mod settings;
+mod timer;
 mod ui;
 mod util;
 
