@@ -40,7 +40,7 @@ pub fn ring(ui: &mut Ui, diameter: f32, fraction: f32, color: Color32, text: &st
         Align2::CENTER_CENTER,
         text,
         FontId::monospace(diameter * 0.2),
-        ui.visuals().text_color(),
+        ui.visuals().strong_text_color(),
     );
     painter.text(
         c + vec2(0.0, diameter * 0.15),
