@@ -6,6 +6,7 @@ mod clock;
 mod db;
 mod pomodoro;
 mod settings;
+mod stats;
 mod stopwatch;
 mod timer;
 mod ui;
