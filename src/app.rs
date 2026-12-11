@@ -1,6 +1,7 @@
 use crate::db::Db;
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
+use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
 use crate::{alert, ui};
 use eframe::egui::{self, Color32};
@@ -17,6 +18,7 @@ pub struct Env<'a> {
 enum Tab {
     Timer,
     Pomodoro,
+    Stopwatch,
 }
 
 pub struct App {
@@ -25,6 +27,7 @@ pub struct App {
     tab: Tab,
     timers: Timers,
     pomodoro: Pomodoro,
+    stopwatch: Stopwatch,
     banner: Option<(String, Instant)>,
     themed: Option<bool>,
 }
@@ -39,6 +42,7 @@ impl App {
             tab: Tab::Pomodoro,
             timers: Timers::default(),
             pomodoro,
+            stopwatch: Stopwatch::default(),
             banner: None,
             themed: None,
         }
@@ -65,7 +69,7 @@ impl App {
 
 
     fn any_running(&self) -> bool {
-        self.timers.any_running() || self.pomodoro.running()
+        self.timers.any_running() || self.pomodoro.running() || self.stopwatch.running()
     }
 }
 
@@ -109,6 +113,7 @@ impl eframe::App for App {
             for (tab, name) in [
                 (Tab::Timer, "Timer"),
                 (Tab::Pomodoro, "Pomodoro"),
+                (Tab::Stopwatch, "Stopwatch"),
             ] {
                 if ui.add_sized([ui.available_width(), 32.0], egui::Button::selectable(self.tab == tab, name)).clicked() {
                     self.tab = tab;
@@ -141,6 +146,7 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Timer => self.timers.ui(ui, &mut env),
                     Tab::Pomodoro => self.pomodoro.ui(ui, &mut env),
+                    Tab::Stopwatch => self.stopwatch.ui(ui, &mut env),
                 }
             }
             if !notices.is_empty() {
