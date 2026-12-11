@@ -23,6 +23,7 @@ enum Tab {
     Pomodoro,
     Stopwatch,
     Stats,
+    Settings,
 }
 
 pub struct App {
@@ -136,6 +137,15 @@ impl eframe::App for App {
                     }
                 }
             }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.add_space(8.0);
+                if ui
+                    .add_sized([ui.available_width(), 32.0], egui::Button::selectable(self.tab == Tab::Settings, "Settings"))
+                    .clicked()
+                {
+                    self.tab = Tab::Settings;
+                }
+            });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -177,7 +187,11 @@ impl eframe::App for App {
                     Tab::Stats => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env));
                     }
+                    Tab::Settings => {}
                 }
+            }
+            if self.tab == Tab::Settings {
+                changed |= settings_ui(ui, &mut self.settings);
             }
             if changed {
                 self.save_settings();
@@ -187,4 +201,31 @@ impl eframe::App for App {
             }
         });
     }
+}
+
+fn settings_ui(ui: &mut egui::Ui, s: &mut Settings) -> bool {
+    let mut changed = false;
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new("Pomodoro").size(16.0));
+    egui::Grid::new("pomo_settings").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
+        for (label, value, range) in [
+            ("Focus (minutes)", &mut s.focus_min, 1..=180),
+            ("Short break (minutes)", &mut s.short_min, 1..=60),
+            ("Long break (minutes)", &mut s.long_min, 1..=120),
+            ("Focus sessions before a long break", &mut s.sessions_before_long, 1..=12),
+        ] {
+            ui.label(label);
+            changed |= ui.add(egui::DragValue::new(value).range(range)).changed();
+            ui.end_row();
+        }
+    });
+    changed |= ui.checkbox(&mut s.auto_advance, "Start the next phase automatically").changed();
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new("General").size(16.0));
+    changed |= ui.checkbox(&mut s.sound, "Play a sound when a timer or phase ends").changed();
+    changed |= ui.checkbox(&mut s.dark_mode, "Dark mode").changed();
+    changed |= ui.checkbox(&mut s.use_24h, "24-hour clock").changed();
+    ui.add_space(12.0);
+    ui::dim(ui, &format!("Your data is stored in {}", crate::db::data_dir().display()));
+    changed
 }
