@@ -1,3 +1,4 @@
+use crate::clock::ClockView;
 use crate::db::Db;
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
@@ -16,6 +17,7 @@ pub struct Env<'a> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Clock,
     Timer,
     Pomodoro,
     Stopwatch,
@@ -25,6 +27,7 @@ pub struct App {
     db: Db,
     settings: Settings,
     tab: Tab,
+    clock: ClockView,
     timers: Timers,
     pomodoro: Pomodoro,
     stopwatch: Stopwatch,
@@ -40,6 +43,7 @@ impl App {
             db,
             settings,
             tab: Tab::Pomodoro,
+            clock: ClockView::default(),
             timers: Timers::default(),
             pomodoro,
             stopwatch: Stopwatch::default(),
@@ -67,6 +71,9 @@ impl App {
         self.themed = Some(self.settings.dark_mode);
     }
 
+    fn save_settings(&self) {
+        self.settings.save(&self.db);
+    }
 
     fn any_running(&self) -> bool {
         self.timers.any_running() || self.pomodoro.running() || self.stopwatch.running()
@@ -111,6 +118,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("Tempo").size(18.0));
             ui.add_space(10.0);
             for (tab, name) in [
+                (Tab::Clock, "Clock"),
                 (Tab::Timer, "Timer"),
                 (Tab::Pomodoro, "Pomodoro"),
                 (Tab::Stopwatch, "Stopwatch"),
@@ -141,13 +149,26 @@ impl eframe::App for App {
             }
 
             let mut notices = Vec::new();
+            let mut changed = false;
             {
                 let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
                 match self.tab {
+                    Tab::Clock => {
+                        let mut s = env.settings.clone();
+                        if self.clock.ui(ui, &mut env, &mut s) {
+                            changed = true;
+                        }
+                        if changed {
+                            self.settings = s;
+                        }
+                    }
                     Tab::Timer => self.timers.ui(ui, &mut env),
                     Tab::Pomodoro => self.pomodoro.ui(ui, &mut env),
                     Tab::Stopwatch => self.stopwatch.ui(ui, &mut env),
                 }
+            }
+            if changed {
+                self.save_settings();
             }
             if !notices.is_empty() {
                 self.banner = Some((notices.join("  "), Instant::now()));

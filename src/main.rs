@@ -2,6 +2,7 @@
 
 mod alert;
 mod app;
+mod clock;
 mod db;
 mod pomodoro;
 mod settings;
