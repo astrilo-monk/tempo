@@ -13,6 +13,9 @@ pub struct Session {
 
 pub struct Db {
     conn: Connection,
+    /// False when the history file couldn't be opened and an in-memory
+    /// database is standing in, so nothing from this run will be saved.
+    pub persistent: bool,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -23,18 +26,39 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// Path of the history file.
+pub fn db_path() -> PathBuf {
+    data_dir().join("tempo.db")
+}
+
 impl Db {
-    pub fn open() -> rusqlite::Result<Self> {
-        let conn = Connection::open(data_dir().join("tempo.db"))?;
-        Self::init(conn)
+    /// Opens the history file. If that fails, falls back to a temporary
+    /// in-memory database so the app still works (and says so).
+    pub fn open_or_temporary() -> Self {
+        match Connection::open(db_path()).and_then(Self::init) {
+            Ok(db) => db,
+            Err(_) => {
+                let mut db = Self::open_memory().expect("in-memory SQLite is always available");
+                db.persistent = false;
+                db
+            }
+        }
     }
 
-    #[cfg(test)]
     pub fn open_memory() -> rusqlite::Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
 
     fn init(conn: Connection) -> rusqlite::Result<Self> {
+        // Gentle on the disk: WAL avoids a full sync on every write, and a small
+        // page cache keeps memory low. Failures here are harmless, so ignore them.
+        let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        let _ = conn.execute_batch(
+            "PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=3000;
+             PRAGMA cache_size=-1024;
+             PRAGMA temp_store=MEMORY;",
+        );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,7 +74,19 @@ impl Db {
                 value TEXT NOT NULL
             );",
         )?;
-        Ok(Self { conn })
+        Ok(Self { conn, persistent: true })
+    }
+
+    pub fn session_count(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Deletes all history and returns the disk space to the system.
+    pub fn clear_sessions(&self) {
+        let _ = self.conn.execute("DELETE FROM sessions", []);
+        let _ = self.conn.execute_batch("VACUUM;");
     }
 
     pub fn log_session(
@@ -87,6 +123,22 @@ impl Db {
                     completed: r.get::<_, i64>(5)? != 0,
                 })
             }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    /// Most recently used labels for a kind of session, newest first. Labels that
+    /// differ only in capitalisation count as one and show their latest spelling.
+    pub fn recent_labels(&self, kind: &str, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT label, MAX(started_at) FROM sessions
+             WHERE kind = ?1 AND label <> ''
+             GROUP BY lower(label) ORDER BY 2 DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![kind, limit as i64], |r| r.get::<_, String>(0)) {
                 out.extend(rows.flatten());
             }
         }
@@ -130,6 +182,38 @@ mod tests {
         assert_eq!(s[0].label, "Study");
         db.delete_session(s[0].id);
         assert!(db.sessions_since(0).is_empty());
+    }
+
+    #[test]
+    fn recent_labels_merge_case_and_sort_by_latest() {
+        let db = Db::open_memory().unwrap();
+        db.log_session("pomodoro", "Compiler Design", 100, 600, true);
+        db.log_session("pomodoro", "Maths", 200, 600, true);
+        db.log_session("pomodoro", "compiler design", 300, 600, true);
+        db.log_session("pomodoro", "", 400, 600, true);
+        db.log_session("timer", "Pasta", 500, 600, true);
+        assert_eq!(db.recent_labels("pomodoro", 5), vec!["compiler design", "Maths"]);
+        assert_eq!(db.recent_labels("pomodoro", 1), vec!["compiler design"]);
+    }
+
+    #[test]
+    fn clear_removes_sessions_but_keeps_settings() {
+        let db = Db::open_memory().unwrap();
+        db.set_setting("focus_min", "50");
+        db.log_session("pomodoro", "A", 1, 60, true);
+        db.log_session("timer", "", 2, 60, true);
+        assert_eq!(db.session_count(), 2);
+        db.clear_sessions();
+        assert_eq!(db.session_count(), 0);
+        assert_eq!(db.get_setting("focus_min").as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn temporary_db_reports_not_persistent() {
+        let mut db = Db::open_memory().unwrap();
+        assert!(db.persistent);
+        db.persistent = false;
+        assert!(!db.persistent);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use crate::app::Env;
 use crate::ui;
-use crate::util::fmt_countdown;
+use crate::util::{fmt_countdown, until_next_second};
 use chrono::Utc;
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Align, FontId, Layout, Ui, vec2};
 use std::time::{Duration, Instant};
 
 struct Item {
@@ -26,23 +26,55 @@ impl Item {
     }
 }
 
+/// The values in the "New timer" popup.
+struct Draft {
+    h: u32,
+    m: u32,
+    s: u32,
+    name: String,
+}
+
 pub struct Timers {
     items: Vec<Item>,
-    new_h: u32,
-    new_m: u32,
-    new_s: u32,
-    new_label: String,
+    modal_open: bool,
+    draft: Draft,
+    error: Option<String>,
 }
 
 impl Default for Timers {
     fn default() -> Self {
-        Self { items: Vec::new(), new_h: 0, new_m: 10, new_s: 0, new_label: String::new() }
+        Self {
+            items: Vec::new(),
+            modal_open: false,
+            draft: Draft { h: 0, m: 10, s: 0, name: String::new() },
+            error: None,
+        }
     }
 }
 
 impl Timers {
     pub fn any_running(&self) -> bool {
         self.items.iter().any(|i| i.running())
+    }
+
+    /// When the display next needs to change, if any timer is running.
+    pub fn next_wake(&self) -> Option<Duration> {
+        self.items
+            .iter()
+            .filter(|i| i.running())
+            .map(|i| until_next_second(i.remaining()))
+            .min()
+    }
+
+    /// Text for the window title: the timer that finishes first.
+    pub fn title_text(&self) -> Option<String> {
+        let item = self
+            .items
+            .iter()
+            .filter(|i| i.running())
+            .min_by_key(|i| i.remaining())?;
+        let name = if item.label.is_empty() { "Timer" } else { item.label.as_str() };
+        Some(format!("{} · {}", fmt_countdown(item.remaining()), name))
     }
 
     fn add(&mut self, secs: u64, label: &str, start: bool) {
@@ -86,44 +118,115 @@ impl Timers {
         }
     }
 
+    fn new_timer_popup(&mut self, ui: &mut Ui) {
+        if !self.modal_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let modal = egui::Modal::new(egui::Id::unique("new_timer_modal")).show(&ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(egui::RichText::new("New timer").size(18.0));
+            ui.add_space(8.0);
+
+            let spacing = ui.spacing().item_spacing.x;
+            let row_w = 3.0 * 90.0 + 2.0 * 16.0 + 4.0 * spacing;
+            ui::centered_block(ui, row_w, |ui| {
+                ui.horizontal_top(|ui| {
+                    let col = Layout::top_down(Align::Center);
+                    let sep = Layout::top_down(Align::Center);
+                    let d = &mut self.draft;
+                    ui::cell(ui, vec2(90.0, 112.0), col, |ui| {
+                        stepper(ui, &mut d.h, 99, false);
+                        ui::dim(ui, "hours");
+                    });
+                    ui::cell(ui, vec2(16.0, 112.0), sep, |ui| {
+                        ui.add_space(32.0);
+                        ui.label(egui::RichText::new(":").size(28.0));
+                    });
+                    ui::cell(ui, vec2(90.0, 112.0), col, |ui| {
+                        stepper(ui, &mut d.m, 59, true);
+                        ui::dim(ui, "minutes");
+                    });
+                    ui::cell(ui, vec2(16.0, 112.0), sep, |ui| {
+                        ui.add_space(32.0);
+                        ui.label(egui::RichText::new(":").size(28.0));
+                    });
+                    ui::cell(ui, vec2(90.0, 112.0), col, |ui| {
+                        stepper(ui, &mut d.s, 59, true);
+                        ui::dim(ui, "seconds");
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.add_sized(
+                [340.0, 30.0],
+                egui::TextEdit::singleline(&mut self.draft.name)
+                    .hint_text("Timer name (optional)")
+                    .char_limit(40),
+            );
+            if let Some(e) = &self.error {
+                ui.label(egui::RichText::new(e).color(ui::DANGER));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let w = (340.0 - ui.spacing().item_spacing.x) / 2.0;
+                if ui.add_sized([w, 32.0], egui::Button::new("Start timer")).clicked() {
+                    let secs = self.draft.h as u64 * 3600
+                        + self.draft.m as u64 * 60
+                        + self.draft.s as u64;
+                    if secs == 0 {
+                        self.error = Some("Set a time greater than zero.".into());
+                    } else {
+                        let name = std::mem::take(&mut self.draft.name);
+                        self.add(secs, &name, true);
+                        self.modal_open = false;
+                    }
+                }
+                if ui.add_sized([w, 32.0], egui::Button::new("Cancel")).clicked() {
+                    self.modal_open = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.modal_open = false;
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, _env: &mut Env) {
         ui.vertical_centered(|ui| {
             ui.add_space(12.0);
             ui.label(egui::RichText::new("New timer").size(16.0));
             ui.add_space(6.0);
+        });
+        let row_w = ui::row_width(ui, 4, 80.0) + ui.spacing().item_spacing.x + 36.0;
+        ui::centered_block(ui, row_w, |ui| {
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
                 for (secs, name) in [(300u64, "5 min"), (600, "10 min"), (1500, "25 min"), (3600, "1 hour")] {
-                    if ui.button(name).clicked() {
-                        let label = self.new_label.clone();
-                        self.add(secs, &label, true);
+                    if ui.add_sized([80.0, 30.0], egui::Button::new(name)).clicked() {
+                        self.add(secs, "", true);
                     }
                 }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 470.0).max(0.0) / 2.0);
-                ui.add(egui::DragValue::new(&mut self.new_h).range(0..=99).suffix(" h"));
-                ui.add(egui::DragValue::new(&mut self.new_m).range(0..=59).suffix(" m"));
-                ui.add(egui::DragValue::new(&mut self.new_s).range(0..=59).suffix(" s"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_label)
-                        .hint_text("Label (optional)")
-                        .desired_width(150.0),
-                );
-                if ui.button("Start timer").clicked() {
-                    let secs = self.new_h as u64 * 3600 + self.new_m as u64 * 60 + self.new_s as u64;
-                    let label = self.new_label.clone();
-                    self.add(secs, &label, true);
+                let plus = egui::Button::new(egui::RichText::new("+").size(16.0));
+                if ui
+                    .add_sized([36.0, 30.0], plus)
+                    .on_hover_text("New custom timer")
+                    .clicked()
+                {
+                    self.modal_open = true;
+                    self.error = None;
                 }
             });
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(6.0);
-            if self.items.is_empty() {
-                ui::dim(ui, "No timers yet. Pick a preset or set a time above.");
-            }
         });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        if self.items.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui::dim(ui, "No timers yet. Pick a preset, or press + for a custom one.");
+            });
+        }
+        self.new_timer_popup(ui);
 
         let mut remove: Option<usize> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -134,7 +237,7 @@ impl Timers {
                         ui.vertical(|ui| {
                             let title = if item.label.is_empty() { "Timer" } else { item.label.as_str() };
                             ui.label(egui::RichText::new(title).size(14.0));
-                            let color = if item.done { ui::BREAK } else { ui.visuals().text_color() };
+                            let color = if item.done { ui::BREAK } else { ui.visuals().strong_text_color() };
                             ui.label(
                                 egui::RichText::new(if item.done {
                                     "Done".to_string()
@@ -182,5 +285,26 @@ impl Timers {
         if let Some(i) = remove {
             self.items.remove(i);
         }
+    }
+}
+
+/// Up arrow, a large two-digit value, down arrow. Minutes and seconds wrap around.
+fn stepper(ui: &mut Ui, value: &mut u32, max: u32, wrap: bool) {
+    if ui::arrow_button(ui, true).clicked() {
+        *value = if *value >= max { if wrap { 0 } else { max } } else { *value + 1 };
+    }
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(FontId::monospace(34.0));
+        ui.add_sized(
+            [80.0, 44.0],
+            egui::DragValue::new(value)
+                .range(0..=max)
+                .speed(0.1)
+                .custom_formatter(|n, _| format!("{:02}", n as u32))
+                .custom_parser(|text| text.trim().parse::<f64>().ok()),
+        );
+    });
+    if ui::arrow_button(ui, false).clicked() {
+        *value = if *value == 0 { if wrap { max } else { 0 } } else { *value - 1 };
     }
 }

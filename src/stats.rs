@@ -5,7 +5,6 @@ use crate::util::fmt_total;
 use chrono::{Duration as CDuration, Local, NaiveDate, TimeZone};
 use eframe::egui::{self, Align2, Color32, FontId, Sense, Ui, vec2};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 pub fn day_of(ts: i64) -> NaiveDate {
     Local
@@ -16,7 +15,11 @@ pub fn day_of(ts: i64) -> NaiveDate {
 }
 
 /// Seconds per day for the `days` days ending at `today` (oldest first).
-pub fn daily_totals(sessions: &[Session], today: NaiveDate, days: i64) -> Vec<(NaiveDate, i64)> {
+pub fn daily_totals<'a>(
+    sessions: impl IntoIterator<Item = &'a Session>,
+    today: NaiveDate,
+    days: i64,
+) -> Vec<(NaiveDate, i64)> {
     let mut map: BTreeMap<NaiveDate, i64> = BTreeMap::new();
     for s in sessions {
         *map.entry(day_of(s.started_at)).or_default() += s.duration_secs;
@@ -41,14 +44,34 @@ pub fn streak(active: &BTreeSet<NaiveDate>, today: NaiveDate) -> u32 {
     n
 }
 
-pub fn by_label(sessions: &[Session]) -> Vec<(String, i64)> {
-    let mut map: BTreeMap<String, i64> = BTreeMap::new();
+pub struct LabelStat {
+    pub name: String,
+    pub secs: i64,
+    pub sessions: usize,
+}
+
+/// Time per label, biggest first. Labels that differ only in capitalisation or
+/// surrounding spaces are one task; the spelling shown is the first one seen, so
+/// pass sessions newest first to get the latest spelling.
+pub fn by_label<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Vec<LabelStat> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: BTreeMap<String, LabelStat> = BTreeMap::new();
     for s in sessions {
-        let key = if s.label.is_empty() { "No label".to_string() } else { s.label.clone() };
-        *map.entry(key).or_default() += s.duration_secs;
+        let shown = s.label.trim();
+        let (key, shown) = if shown.is_empty() {
+            (String::new(), "No label".to_string())
+        } else {
+            (shown.to_lowercase(), shown.to_string())
+        };
+        let entry = map.entry(key.clone()).or_insert_with(|| {
+            order.push(key.clone());
+            LabelStat { name: shown, secs: 0, sessions: 0 }
+        });
+        entry.secs += s.duration_secs;
+        entry.sessions += 1;
     }
-    let mut v: Vec<_> = map.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut v: Vec<LabelStat> = map.into_values().collect();
+    v.sort_by(|a, b| b.secs.cmp(&a.secs).then(a.name.cmp(&b.name)));
     v
 }
 
@@ -87,35 +110,79 @@ enum Range {
     All,
 }
 
+/// Everything the screen shows, worked out once and reused every frame until
+/// the filter, the data or the date changes.
+struct View {
+    key: (&'static str, Range, NaiveDate),
+    today_total: i64,
+    total: i64,
+    sessions: usize,
+    average: i64,
+    streak: u32,
+    chart: Vec<(NaiveDate, i64)>,
+    labels: Vec<LabelStat>,
+    history: Vec<Session>,
+}
+
+fn compute(cache: &[Session], kind: &'static str, range: Range, today: NaiveDate) -> View {
+    let of_kind = || cache.iter().filter(|s| kind == "all" || s.kind == kind);
+    let (days, chart_days) = match range {
+        Range::Week => (Some(7), 7),
+        Range::Month => (Some(30), 30),
+        Range::All => (None, 30),
+    };
+    let cutoff = days.map(|d| today - CDuration::days(d - 1));
+    let in_range = || of_kind().filter(|s| cutoff.map(|c| day_of(s.started_at) >= c).unwrap_or(true));
+
+    let active: BTreeSet<NaiveDate> = of_kind().map(|s| day_of(s.started_at)).collect();
+    let total: i64 = in_range().map(|s| s.duration_secs).sum();
+    let today_total: i64 = of_kind()
+        .filter(|s| day_of(s.started_at) == today)
+        .map(|s| s.duration_secs)
+        .sum();
+    let active_in_range = in_range().map(|s| day_of(s.started_at)).collect::<BTreeSet<_>>().len() as i64;
+
+    View {
+        key: (kind, range, today),
+        today_total,
+        total,
+        sessions: in_range().count(),
+        average: if active_in_range > 0 { total / active_in_range } else { 0 },
+        streak: streak(&active, today),
+        chart: daily_totals(of_kind(), today, chart_days),
+        labels: by_label(in_range()),
+        history: in_range().take(60).cloned().collect(),
+    }
+}
+
 pub struct StatsView {
     kind: &'static str,
     range: Range,
-    cache: Vec<Session>,
-    loaded: Option<Instant>,
+    /// All sessions, newest first. Only held while the Stats tab is open.
+    cache: Option<Vec<Session>>,
+    view: Option<View>,
     message: Option<String>,
 }
 
 impl Default for StatsView {
     fn default() -> Self {
-        Self { kind: "all", range: Range::Week, cache: Vec::new(), loaded: None, message: None }
+        Self { kind: "all", range: Range::Week, cache: None, view: None, message: None }
     }
 }
 
 impl StatsView {
+    /// The data changed: reload from the database next time the screen is drawn.
     pub fn invalidate(&mut self) {
-        self.loaded = None;
+        self.cache = None;
+        self.view = None;
     }
 
-    fn refresh(&mut self, env: &Env) {
-        let stale = self.loaded.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true);
-        if stale {
-            self.cache = env.db.sessions_since(0);
-            self.loaded = Some(Instant::now());
-        }
+    /// Frees the history from memory when you leave the Stats tab.
+    pub fn release(&mut self) {
+        self.invalidate();
     }
 
     pub fn ui(&mut self, ui: &mut Ui, env: &mut Env) {
-        self.refresh(env);
         let today = Local::now().date_naive();
 
         ui.add_space(8.0);
@@ -131,42 +198,25 @@ impl StatsView {
         });
         ui.add_space(8.0);
 
-        let by_kind: Vec<Session> = self
-            .cache
-            .iter()
-            .filter(|s| self.kind == "all" || s.kind == self.kind)
-            .cloned()
-            .collect();
-        let range_days = match self.range {
-            Range::Week => Some(7),
-            Range::Month => Some(30),
-            Range::All => None,
-        };
-        let cutoff = range_days.map(|d| today - CDuration::days(d - 1));
-        let in_range: Vec<Session> = by_kind
-            .iter()
-            .filter(|s| cutoff.map(|c| day_of(s.started_at) >= c).unwrap_or(true))
-            .cloned()
-            .collect();
-
-        let active: BTreeSet<NaiveDate> = by_kind.iter().map(|s| day_of(s.started_at)).collect();
-        let total: i64 = in_range.iter().map(|s| s.duration_secs).sum();
-        let today_total: i64 = by_kind
-            .iter()
-            .filter(|s| day_of(s.started_at) == today)
-            .map(|s| s.duration_secs)
-            .sum();
-        let active_in_range = in_range.iter().map(|s| day_of(s.started_at)).collect::<BTreeSet<_>>().len() as i64;
-        let avg = if active_in_range > 0 { total / active_in_range } else { 0 };
+        if self.cache.is_none() {
+            self.cache = Some(env.db.sessions_since(0));
+            self.view = None;
+        }
+        let key = (self.kind, self.range, today);
+        if self.view.as_ref().map(|v| v.key != key).unwrap_or(true) {
+            let cache = self.cache.as_deref().unwrap_or(&[]);
+            self.view = Some(compute(cache, self.kind, self.range, today));
+        }
+        let Some(view) = self.view.as_ref() else { return };
 
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 4.0 * 8.0) / 5.0;
             for (label, value) in [
-                ("Today", fmt_total(today_total)),
-                ("In range", fmt_total(total)),
-                ("Sessions", in_range.len().to_string()),
-                ("Daily average", fmt_total(avg)),
-                ("Streak", format!("{} days", streak(&active, today))),
+                ("Today", fmt_total(view.today_total)),
+                ("In range", fmt_total(view.total)),
+                ("Sessions", view.sessions.to_string()),
+                ("Daily average", fmt_total(view.average)),
+                ("Streak", format!("{} days", view.streak)),
             ] {
                 egui::Frame::new()
                     .fill(ui.visuals().faint_bg_color)
@@ -174,33 +224,30 @@ impl StatsView {
                     .inner_margin(10.0)
                     .show(ui, |ui| {
                         ui.set_width(w - 20.0);
-                        ui::dim(ui, label);
-                        ui.label(egui::RichText::new(value).size(20.0));
+                        ui.vertical(|ui| {
+                            ui::dim(ui, label);
+                            ui.label(egui::RichText::new(value).size(20.0).strong());
+                        });
                     });
             }
         });
 
         ui.add_space(12.0);
-        let chart_days = match self.range {
-            Range::Week => 7,
-            _ => 30,
-        };
-        let totals = daily_totals(&by_kind, today, chart_days);
-        draw_bars(ui, &totals);
+        draw_bars(ui, &view.chart);
 
         ui.add_space(12.0);
-        let labels = by_label(&in_range);
-        if !labels.is_empty() {
-            ui.label(egui::RichText::new("Time by label").size(15.0));
-            let max = labels.first().map(|l| l.1).unwrap_or(1).max(1) as f32;
-            egui::Grid::new("labels").num_columns(3).spacing([14.0, 5.0]).show(ui, |ui| {
-                for (name, secs) in labels.iter().take(8) {
-                    ui.label(name);
-                    ui.label(fmt_total(*secs));
-                    let (rect, _) = ui.allocate_exact_size(vec2(260.0, 10.0), Sense::hover());
+        if !view.labels.is_empty() {
+            ui.label(egui::RichText::new("Time by task").size(15.0));
+            let max = view.labels.first().map(|l| l.secs).unwrap_or(1).max(1) as f32;
+            egui::Grid::new("labels").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                for l in view.labels.iter().take(10) {
+                    ui.label(&l.name);
+                    ui.label(egui::RichText::new(fmt_total(l.secs)).monospace());
+                    ui::dim(ui, &format!("{} session{}", l.sessions, if l.sessions == 1 { "" } else { "s" }));
+                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.inactive.bg_fill);
                     let mut fill = rect;
-                    fill.set_width(rect.width() * (*secs as f32 / max));
+                    fill.set_width(rect.width() * (l.secs as f32 / max));
                     ui.painter().rect_filled(fill, 3.0, ui::ACCENT);
                     ui.end_row();
                 }
@@ -211,19 +258,27 @@ impl StatsView {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("History").size(15.0));
             if ui.button("Export CSV").clicked() {
-                self.message = Some(export(&by_kind));
+                let kind = self.kind;
+                let all: Vec<Session> = self
+                    .cache
+                    .iter()
+                    .flatten()
+                    .filter(|s| kind == "all" || s.kind == kind)
+                    .cloned()
+                    .collect();
+                self.message = Some(export(&all));
             }
             if let Some(m) = &self.message {
                 ui::dim(ui, m);
             }
         });
         ui.add_space(4.0);
-        if in_range.is_empty() {
+        if view.history.is_empty() {
             ui::dim(ui, "Nothing logged yet. Finish a Pomodoro, timer, or saved stopwatch run and it shows up here.");
         }
         let mut delete: Option<i64> = None;
         egui::Grid::new("history").num_columns(6).spacing([18.0, 6.0]).striped(true).show(ui, |ui| {
-            for s in in_range.iter().take(60) {
+            for s in &view.history {
                 let when = Local
                     .timestamp_opt(s.started_at, 0)
                     .single()
@@ -342,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_sorted_by_time() {
+    fn labels_group_ignoring_case_and_sort_by_time() {
         let mk = |label: &str, secs| Session {
             id: 0,
             kind: "pomodoro".into(),
@@ -351,10 +406,18 @@ mod tests {
             duration_secs: secs,
             completed: true,
         };
-        let v = by_label(&[mk("a", 60), mk("b", 300), mk("a", 120), mk("", 10)]);
-        assert_eq!(v[0], ("b".to_string(), 300));
-        assert_eq!(v[1], ("a".to_string(), 180));
-        assert_eq!(v[2].0, "No label");
+        // newest first, as the database returns them
+        let v = by_label(&[
+            mk("compiler design", 1500),
+            mk("Maths", 300),
+            mk("Compiler Design", 1500),
+            mk(" ", 10),
+        ]);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].name, "compiler design");
+        assert_eq!((v[0].secs, v[0].sessions), (3000, 2));
+        assert_eq!(v[1].name, "Maths");
+        assert_eq!(v[2].name, "No label");
     }
 
     #[test]

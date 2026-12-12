@@ -3,12 +3,32 @@ name = "tempo"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# OpenGL renderer: much lighter on RAM and disk than wgpu. If the app won't open
+# on a machine with an unusual graphics setup, build with:
+#   cargo build --release --no-default-features --features wgpu
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+
 [dependencies]
 chrono = "0.4.46"
 chrono-tz = "0.10.4"
 dirs = "7.0.0"
-eframe = "0.38.0"
+eframe = { version = "0.38.0", default-features = false, features = [
+    "default_fonts",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_Debug"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

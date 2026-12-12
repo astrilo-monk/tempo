@@ -29,6 +29,20 @@ impl Stopwatch {
         self.accumulated + self.running_since.map(|t| t.elapsed()).unwrap_or_default()
     }
 
+    pub fn toggle(&mut self) {
+        if self.running() {
+            self.stop();
+        } else {
+            self.start();
+        }
+    }
+
+    pub fn lap(&mut self) {
+        if self.running() {
+            self.lap_now();
+        }
+    }
+
     fn start(&mut self) {
         if self.running_since.is_none() {
             if self.elapsed().is_zero() {
@@ -45,7 +59,7 @@ impl Stopwatch {
         }
     }
 
-    fn lap(&mut self) {
+    fn lap_now(&mut self) {
         let total = self.elapsed();
         let last = self.laps.last().map(|l| l.total).unwrap_or_default();
         self.laps.push(Lap { split: total.saturating_sub(last), total });
@@ -84,7 +98,7 @@ impl Stopwatch {
                     .add_enabled(self.running(), egui::Button::new("Lap").min_size(egui::vec2(90.0, 32.0)))
                     .clicked()
                 {
-                    self.lap();
+                    self.lap_now();
                 }
                 let can_save = !self.running() && !self.elapsed().is_zero();
                 if ui
