@@ -9,11 +9,15 @@ A personal desktop app for Windows and Linux, written in Rust. It has a clock, t
 - **Pomodoro**: write what you're working on, then start. Focus, short break and long break lengths are editable right on the screen (with presets), phases can auto-advance, and recent tasks are one click away. Session dots fill as you go.
 - **Stopwatch**: laps with best and worst highlighted, optional label, save to history.
 - **Stats**: time today and over 7 or 30 days, sessions, daily average, streak, daily chart, time per task (for example, how long you spent on Compiler Design), full history, CSV export.
-- A banner and taskbar attention request when a timer or Pomodoro phase ends, plus a sound on Windows. Timers keep running while the window is minimised.
+- A banner and taskbar attention request when a timer or Pomodoro phase ends, plus a sound you can choose in Settings (Chime, Bell, Soft, Digital, Classic beeps, or your own sounds) with a volume control and a Preview button. Use "Add sound..." in Settings to pick a WAV, MP3, WMA, M4A, OGG or FLAC file (up to 5 MB); Tempo keeps a copy in its sounds folder, so it still works if the original moves. "Remove" deletes only that copy. On Windows the sound plays through the system audio; on Linux it needs `paplay`, `pw-play` or `aplay` installed. Timers keep running while the window is minimised.
+- The window title shows the live countdown (for example `24:31 · Focus - Compiler Design - Tempo`), and a green dot in the sidebar marks anything that is running.
+- Closing the app mid-session keeps the focus time you already put in (a session of a minute or more is saved as stopped early).
+- Keyboard shortcuts: `Ctrl+1` to `Ctrl+5` switch screens, `Space` starts or pauses the Pomodoro or stopwatch, `L` takes a lap.
+- Light on resources: it only redraws when something on screen changes, so a running timer uses almost no CPU.
 
 ## Where your data lives
 
-Everything stays on your computer in a single SQLite file.
+Everything stays on your computer in a single SQLite file. Settings has a Storage section that shows its size, opens the folder, and can delete your history.
 
 | System  | Location                          |
 | ------- | --------------------------------- |
@@ -74,6 +78,14 @@ EOF
 Make sure `~/.local/bin` is on your `PATH`, or use the full path in `Exec=`.
 
 Differences on Linux: no completion sound (the chime is Windows-only), and whether the taskbar entry flashes depends on your desktop environment.
+
+## Graphics backend
+
+Tempo uses the OpenGL renderer, which keeps memory and file size low. If it doesn't open on an unusual graphics setup (some virtual machines or remote desktops), build with the other renderer instead:
+
+```
+cargo build --release --no-default-features --features wgpu
+```
 
 ## Tests
 
