@@ -307,9 +307,7 @@ impl Pomodoro {
             ui.horizontal(|ui| {
                 let main = if self.running() { "Pause" } else { "Start" };
                 let can_press = self.running() || !needs_task;
-                if ui
-                    .add_enabled(can_press, egui::Button::new(main).min_size(egui::vec2(90.0, 32.0)))
-                    .clicked()
+                if ui::primary_button(ui, can_press, main, color, egui::vec2(90.0, 32.0)).clicked()
                 {
                     if self.running() {
                         self.pause();

@@ -5,8 +5,8 @@
 //! away. The only memory is a 2048-sample window and some tables (about 40 KB).
 //! The listener only exists while the visualizer is switched on.
 //!
-//! On Windows it uses WASAPI "loopback" (the same sound you hear). Other systems
-//! have no listener yet.
+//! On Windows it uses WASAPI "loopback", either of everything you hear or of
+//! just the apps you picked (see `apps.rs`). Other systems have no listener yet.
 //!
 //! The bands are approximate: they tell you how much low, middle and high
 //! frequency energy there is, not which instrument is playing.
@@ -14,7 +14,20 @@
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Number of points in the spectrum that shapes the wave, low to high.
+pub const SPECTRUM: usize = 32;
+
+/// Whose sound to listen to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Source {
+    /// Everything the computer plays.
+    #[default]
+    Everything,
+    /// Only these programs (lower case, such as `spotify.exe`).
+    Apps(Vec<String>),
+}
 
 /// What the listener last heard, as plain numbers. Every value is 0.0 to 1.0.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -27,6 +40,8 @@ pub struct Features {
     pub treble: f32,
     /// Overall loudness relative to recent loudness.
     pub level: f32,
+    /// Finer detail from low to high, for the shape of the wave.
+    pub spectrum: [f32; SPECTRUM],
 }
 
 /// Shared between the audio thread (writes) and the UI (reads).
@@ -39,6 +54,11 @@ pub struct Shared {
     treble: AtomicU32,
     level: AtomicU32,
     loud: AtomicBool,
+    spectrum: [AtomicU32; SPECTRUM],
+    /// The chosen app being followed.
+    following: Mutex<Option<String>>,
+    /// Why a chosen app can't be heard.
+    problem: Mutex<Option<String>>,
 }
 
 fn store(a: &AtomicU32, v: f32) {
@@ -66,7 +86,14 @@ impl Shared {
             mids: load(&self.mids),
             treble: load(&self.treble),
             level: load(&self.level),
+            spectrum: std::array::from_fn(|i| load(&self.spectrum[i])),
         }
+    }
+    pub fn following(&self) -> Option<String> {
+        self.following.lock().ok().and_then(|f| f.clone())
+    }
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().ok().and_then(|f| f.clone())
     }
 }
 
@@ -183,6 +210,9 @@ pub struct Analyzer {
     /// (first bin, one past the last bin) for bass, mids and treble.
     bins: [(usize, usize); 3],
     band_ref: [f32; 3],
+    /// Bin range and high-frequency boost of each spectrum point.
+    points: [(usize, usize, f32); SPECTRUM],
+    point_ref: f32,
 }
 
 impl Analyzer {
@@ -197,7 +227,17 @@ impl Analyzer {
             .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos())
             .collect();
         let hann_power = hann.iter().map(|w| w * w).sum();
+        // Spread evenly in pitch from 40 Hz to 12 kHz. Music has much less
+        // energy up high, so higher points are boosted to stay visible.
+        let hz = |i: usize| 40.0 * 300.0_f32.powf(i as f32 / SPECTRUM as f32);
+        let points = std::array::from_fn(|i| {
+            let lo = bin(hz(i));
+            let hi = bin(hz(i + 1)).max(lo + 1);
+            (lo, hi, (hz(i) / 200.0).max(1.0).powf(0.35))
+        });
         Self {
+            points,
+            point_ref: BAND_REF_FLOOR,
             dt,
             low_a: 1.0 - (-std::f32::consts::TAU * 150.0 / sr).exp(),
             low: 0.0,
@@ -270,12 +310,14 @@ impl Analyzer {
         self.prev_bass = bass_rms;
 
         let [bass, mids, treble] = self.band_energies();
+        let spectrum = self.spectrum();
         Frame {
             features: Features {
                 bass,
                 mids,
                 treble,
                 level: (all / self.reference).clamp(0.0, 1.0),
+                spectrum,
             },
             beat,
         }
@@ -301,6 +343,20 @@ impl Analyzer {
         }
         out
     }
+
+    /// Finer bands from the FFT that `band_energies` just ran.
+    fn spectrum(&mut self) -> [f32; SPECTRUM] {
+        let scale = 2.0 / (FFT_SIZE as f32 * self.hann_power);
+        let rms: [f32; SPECTRUM] = std::array::from_fn(|i| {
+            let (lo, hi, boost) = self.points[i];
+            let power: f32 = (lo..hi).map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k]).sum();
+            (power * scale).sqrt() * boost
+        });
+        // One shared reference, so the loud parts of the song stand out from the rest.
+        let peak = rms.iter().copied().fold(0.0, f32::max);
+        self.point_ref = (self.point_ref * self.ref_decay.powi(8)).max(peak).max(BAND_REF_FLOOR);
+        rms.map(|v| ((v - BAND_GATE) / (self.point_ref - BAND_GATE)).clamp(0.0, 1.0))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,18 +366,21 @@ impl Analyzer {
 /// Publishes analysis results and wakes the window when something starts, so
 /// the app does no polling while it is quiet.
 #[derive(Clone)]
-struct Sink {
+pub struct Sink {
     shared: Arc<Shared>,
     ctx: egui::Context,
 }
 
 impl Sink {
-    fn publish(&self, f: Frame) {
+    pub fn publish(&self, f: Frame) {
         let s = &self.shared;
         store(&s.bass, f.features.bass);
         store(&s.mids, f.features.mids);
         store(&s.treble, f.features.treble);
         store(&s.level, f.features.level);
+        for (slot, v) in s.spectrum.iter().zip(f.features.spectrum) {
+            store(slot, v);
+        }
         let mut wake = false;
         if let Some(strength) = f.beat {
             store(&s.beat_strength, strength);
@@ -337,47 +396,70 @@ impl Sink {
             self.ctx.request_repaint();
         }
     }
+
+    pub fn set_following(&self, exe: Option<&str>) {
+        if let Ok(mut current) = self.shared.following.lock() {
+            if current.as_deref() != exe {
+                *current = exe.map(String::from);
+                self.ctx.request_repaint();
+            }
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_problem(&self, problem: Option<String>) {
+        if let Ok(mut current) = self.shared.problem.lock() {
+            if *current != problem {
+                *current = problem;
+                self.ctx.request_repaint();
+            }
+        }
+    }
 }
 
 /// A running listener. Dropping it stops listening and frees everything.
 pub struct Capture {
     pub shared: Arc<Shared>,
-    stop: Option<mpsc::Sender<()>>,
+    /// Sends new app choices. Closing it stops the thread.
+    control: mpsc::Sender<Vec<String>>,
 }
 
 impl Capture {
-    pub fn start(ctx: egui::Context) -> Result<Capture, String> {
+    pub fn start(ctx: egui::Context, source: &Source) -> Result<Capture, String> {
         let shared = Arc::new(Shared::default());
         let sink = Sink { shared: shared.clone(), ctx };
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (control, control_rx) = mpsc::channel::<Vec<String>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let source = source.clone();
         std::thread::Builder::new()
             .name("tempo-audio".into())
-            .stack_size(256 * 1024)
-            .spawn(move || run(sink, stop_rx, ready_tx))
+            .stack_size(512 * 1024)
+            .spawn(move || run(sink, source, control_rx, ready_tx))
             .map_err(|e| format!("Couldn't start the sound listener: {e}"))?;
         match ready_rx.recv_timeout(std::time::Duration::from_secs(4)) {
-            Ok(Ok(())) => Ok(Capture { shared, stop: Some(stop_tx) }),
+            Ok(Ok(())) => Ok(Capture { shared, control }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("The sound listener didn't start.".into()),
         }
     }
-}
 
-impl Drop for Capture {
-    fn drop(&mut self) {
-        // Closing the channel tells the thread to let go of the audio device.
-        self.stop.take();
+    /// Changes which apps a per-app listener follows.
+    pub fn set_apps(&self, apps: Vec<String>) {
+        let _ = self.control.send(apps);
     }
 }
 
 #[cfg(windows)]
-fn run(sink: Sink, stop: mpsc::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) {
+fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: mpsc::Sender<Result<(), String>>) {
+    if let Source::Apps(apps) = source {
+        crate::apps::listen(sink, control, apps, ready);
+        return;
+    }
     match open_loopback(sink) {
         Ok(stream) => {
             let _ = ready.send(Ok(()));
             // Sleep until the Capture is dropped. The stream keeps running meanwhile.
-            let _ = stop.recv();
+            while control.recv().is_ok() {}
             drop(stream);
         }
         Err(e) => {
@@ -417,6 +499,7 @@ where
     f32: cpal::FromSample<T>,
 {
     use cpal::traits::DeviceTrait;
+    #[allow(unused_imports)]
     use cpal::Sample;
 
     let channels = config.channels.max(1) as usize;
@@ -439,21 +522,28 @@ where
 /// Only for trying the visuals on systems without a listener: set
 /// `TEMPO_FAKE_AUDIO=1` and a made-up drum loop with a pad plays into the analyser.
 #[cfg(not(windows))]
-fn run(sink: Sink, stop: mpsc::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) {
+fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: mpsc::Sender<Result<(), String>>) {
     if std::env::var_os("TEMPO_FAKE_AUDIO").is_none() {
         let _ = ready.send(Err("Sound-reactive visuals need Windows for now.".into()));
         return;
     }
     let _ = ready.send(Ok(()));
+    let mut apps = match source {
+        Source::Apps(apps) => apps,
+        Source::Everything => Vec::new(),
+    };
     let sr = 48_000u32;
     let mut analyzer = Analyzer::new(sr);
     let mut t = 0usize;
     let start = std::time::Instant::now();
     let mut n = 0u32;
     loop {
-        if let Err(mpsc::TryRecvError::Disconnected) = stop.try_recv() {
-            return;
+        match control.try_recv() {
+            Ok(new) => apps = new,
+            Err(mpsc::TryRecvError::Disconnected) => return,
+            Err(mpsc::TryRecvError::Empty) => {}
         }
+        sink.set_following(apps.first().map(String::as_str));
         analyzer.process(drum_loop(t, HOP, sr), |f| sink.publish(f));
         t += HOP;
         n += 1;
@@ -647,6 +737,23 @@ mod tests {
         let quiet = frames[frames.len() - 1].features.level;
         assert!(loud > 0.9, "{loud}");
         assert!((0.15..0.4).contains(&quiet), "{quiet}");
+    }
+
+    #[test]
+    fn the_spectrum_runs_from_low_to_high() {
+        let peak = |hz: f32| {
+            let frames = run_samples(sine(hz, 0.5, 1.0, SR), SR);
+            let s = frames.last().unwrap().features.spectrum;
+            (0..SPECTRUM).max_by(|a, b| s[*a].total_cmp(&s[*b])).unwrap()
+        };
+        let (low, mid, high) = (peak(80.0), peak(1000.0), peak(8000.0));
+        assert!(low < mid && mid < high, "{low} {mid} {high}");
+    }
+
+    #[test]
+    fn silence_has_a_flat_spectrum() {
+        let frames = run_samples(std::iter::repeat(0.0).take(SR as usize), SR);
+        assert!(frames.iter().all(|f| f.features.spectrum == [0.0; SPECTRUM]));
     }
 
     #[test]
