@@ -366,7 +366,13 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.visual.paint(ui.painter(), ui.max_rect(), self.settings.vis_color, self.settings.dark_mode);
+            self.visual.paint(
+                ui.painter(),
+                ui.max_rect(),
+                self.settings.vis_color,
+                self.settings.dark_mode,
+                self.settings.vis_smooth,
+            );
             if !self.db.persistent {
                 ui.label(
                     egui::RichText::new(
@@ -534,7 +540,12 @@ fn settings_ui(
             }
         }
     });
-    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers and discarded.");
+    ui.horizontal(|ui| {
+        ui.label("Ripple style");
+        ui.selectable_value(&mut s.vis_smooth, false, "ASCII");
+        ui.selectable_value(&mut s.vis_smooth, true, "Smooth lines");
+    });
+    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers (bass, mids, treble, loudness) and discarded.");
     ui.checkbox(&mut s.use_24h, "24-hour clock");
 
     ui.add_space(12.0);

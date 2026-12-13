@@ -19,6 +19,8 @@ pub struct Settings {
     pub visualizer: bool,
     /// Index into `visualizer::COLORS`.
     pub vis_color: usize,
+    /// Draw the ripples as smooth lines instead of ASCII characters.
+    pub vis_smooth: bool,
     pub world_clocks: Vec<String>,
 }
 
@@ -37,7 +39,8 @@ impl Default for Settings {
             sound_file: String::new(),
             dark_mode: true,
             visualizer: false,
-            vis_color: 0,
+            vis_color: 2,
+            vis_smooth: false,
             world_clocks: vec![
                 "Europe/London".into(),
                 "America/New_York".into(),
@@ -89,6 +92,7 @@ impl Settings {
             sound_file: db.get_setting("sound_file").unwrap_or_default(),
             dark_mode: flag("dark_mode", d.dark_mode),
             visualizer: flag("visualizer", d.visualizer),
+            vis_smooth: db.get_setting("vis_style").map(|v| v == "smooth").unwrap_or(d.vis_smooth),
             vis_color: db
                 .get_setting("vis_color")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -113,6 +117,7 @@ impl Settings {
         db.set_setting("dark_mode", b(self.dark_mode));
         db.set_setting("visualizer", b(self.visualizer));
         db.set_setting("vis_color", &self.vis_color.to_string());
+        db.set_setting("vis_style", if self.vis_smooth { "smooth" } else { "ascii" });
         db.set_setting("world_clocks", &self.world_clocks.join(","));
     }
 }
