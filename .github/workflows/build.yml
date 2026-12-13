@@ -3,7 +3,11 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -18,3 +22,16 @@ jobs:
         with:
           name: tempo-windows
           path: target/release/tempo.exe
+      # Pushing a tag such as v0.1.0 publishes a GitHub Release with the app attached.
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path target/release/tempo.exe -DestinationPath Tempo-windows.zip
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/tempo.exe
+            Tempo-windows.zip
+          generate_release_notes: true
