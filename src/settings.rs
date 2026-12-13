@@ -1,4 +1,5 @@
 use crate::db::Db;
+use crate::sound::SoundKind;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -9,7 +10,15 @@ pub struct Settings {
     pub auto_advance: bool,
     pub use_24h: bool,
     pub sound: bool,
+    pub sound_kind: SoundKind,
+    pub sound_volume: u32,
+    /// Path to a WAV file, used when the sound is "My own WAV file".
+    pub sound_file: String,
     pub dark_mode: bool,
+    /// Sound-reactive ripple background (listens to the PC's audio while on).
+    pub visualizer: bool,
+    /// Index into `visualizer::COLORS`.
+    pub vis_color: usize,
     pub world_clocks: Vec<String>,
 }
 
@@ -23,7 +32,12 @@ impl Default for Settings {
             auto_advance: true,
             use_24h: true,
             sound: true,
+            sound_kind: SoundKind::Chime,
+            sound_volume: 70,
+            sound_file: String::new(),
             dark_mode: true,
+            visualizer: false,
+            vis_color: 0,
             world_clocks: vec![
                 "Europe/London".into(),
                 "America/New_York".into(),
@@ -63,7 +77,23 @@ impl Settings {
             auto_advance: flag("auto_advance", d.auto_advance),
             use_24h: flag("use_24h", d.use_24h),
             sound: flag("sound", d.sound),
+            sound_kind: db
+                .get_setting("sound_kind")
+                .and_then(|v| SoundKind::from_key(&v))
+                .unwrap_or(d.sound_kind),
+            sound_volume: db
+                .get_setting("sound_volume")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| v.min(100))
+                .unwrap_or(d.sound_volume),
+            sound_file: db.get_setting("sound_file").unwrap_or_default(),
             dark_mode: flag("dark_mode", d.dark_mode),
+            visualizer: flag("visualizer", d.visualizer),
+            vis_color: db
+                .get_setting("vis_color")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v < crate::visualizer::COLORS.len())
+                .unwrap_or(d.vis_color),
             world_clocks,
         }
     }
@@ -77,7 +107,12 @@ impl Settings {
         db.set_setting("auto_advance", b(self.auto_advance));
         db.set_setting("use_24h", b(self.use_24h));
         db.set_setting("sound", b(self.sound));
+        db.set_setting("sound_kind", self.sound_kind.key());
+        db.set_setting("sound_volume", &self.sound_volume.to_string());
+        db.set_setting("sound_file", &self.sound_file);
         db.set_setting("dark_mode", b(self.dark_mode));
+        db.set_setting("visualizer", b(self.visualizer));
+        db.set_setting("vis_color", &self.vis_color.to_string());
         db.set_setting("world_clocks", &self.world_clocks.join(","));
     }
 }

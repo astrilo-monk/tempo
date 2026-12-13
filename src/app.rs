@@ -2,10 +2,14 @@ use crate::clock::ClockView;
 use crate::db::Db;
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
+use crate::sound::SoundKind;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::stats::StatsView;
 use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
-use crate::{alert, ui};
+use crate::visualizer::{self, Status, Visualizer};
+use crate::{alert, sound, ui};
 use crate::util::fmt_bytes;
 use chrono::Local;
 use eframe::egui::{self, Color32, Key, Modifiers, vec2};
@@ -42,6 +46,62 @@ pub struct App {
     save_due: Option<Instant>,
     title: String,
     confirm_clear: bool,
+    sounds: SoundPicker,
+    visual: Visualizer,
+}
+
+/// State of the "add your own sound" controls in Settings.
+#[derive(Default)]
+struct SoundPicker {
+    /// Names of the sounds you have added (read when Settings opens).
+    files: Vec<String>,
+    loaded: bool,
+    /// Set while the file chooser is open on its own thread.
+    pending: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    message: Option<String>,
+}
+
+impl SoundPicker {
+    fn refresh(&mut self) {
+        self.files = sound::list_custom();
+        self.loaded = true;
+    }
+
+    fn start(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sound::pick_file());
+        });
+        self.pending = Some(rx);
+        self.message = None;
+    }
+
+    /// Checks whether the chooser has finished. Returns the name of a newly
+    /// added sound.
+    fn poll(&mut self) -> Option<String> {
+        let result = match self.pending.as_ref()?.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The file chooser closed unexpectedly.".into()),
+        };
+        self.pending = None;
+        match result {
+            Ok(Some(path)) => match sound::add_custom(&path) {
+                Ok(name) => {
+                    self.refresh();
+                    self.message = Some(format!("Added {name}."));
+                    return Some(name);
+                }
+                Err(e) => self.message = Some(e),
+            },
+            Ok(None) => {}
+            Err(e) => self.message = Some(e),
+        }
+        None
+    }
 }
 
 impl App {
@@ -62,6 +122,8 @@ impl App {
             save_due: None,
             title: String::new(),
             confirm_clear: false,
+            sounds: SoundPicker::default(),
+            visual: Visualizer::default(),
         }
     }
 
@@ -116,6 +178,10 @@ impl App {
             let ms = 1000 - Local::now().timestamp_subsec_millis() as u64;
             wake.push(Duration::from_millis(ms + 8));
         }
+        wake.extend(self.visual.next_wake());
+        if self.sounds.pending.is_some() {
+            wake.push(Duration::from_millis(200));
+        }
         if let Some(t) = self.save_due {
             wake.push(t.saturating_duration_since(Instant::now()));
         }
@@ -139,7 +205,7 @@ impl App {
         let typing = ctx.egui_wants_keyboard_input();
         let tab = self.tab;
         let mut go: Option<Tab> = None;
-        let (mut space, mut lap) = (false, false);
+        let (mut space, mut lap, mut ripples) = (false, false, false);
         ctx.input_mut(|i| {
             for (key, t) in [
                 (Key::Num1, Tab::Clock),
@@ -155,6 +221,7 @@ impl App {
             if !typing {
                 space = i.consume_key(Modifiers::NONE, Key::Space);
                 lap = i.consume_key(Modifiers::NONE, Key::L);
+                ripples = i.consume_key(Modifiers::NONE, Key::V);
             }
         });
         if let Some(t) = go {
@@ -162,6 +229,10 @@ impl App {
             if t == Tab::Stats {
                 self.stats.invalidate();
             }
+        }
+        if ripples {
+            self.settings.visualizer = !self.settings.visualizer;
+            self.save_settings_soon();
         }
         match tab {
             Tab::Pomodoro if space => self.pomodoro.toggle(),
@@ -183,11 +254,21 @@ impl eframe::App for App {
         }
         if !notices.is_empty() {
             if self.settings.sound {
-                alert::chime();
+                sound::play(&self.settings);
             }
             alert::attention(ctx);
             self.stats.invalidate();
             self.banner = Some((notices.join("  "), Instant::now()));
+        }
+        self.visual.sync(self.settings.visualizer, ctx);
+        self.visual.tick();
+        if let Some(name) = self.sounds.poll() {
+            self.settings.sound_kind = SoundKind::Custom;
+            self.settings.sound_file = name;
+            self.save_settings_now();
+        }
+        if let Some(e) = sound::take_error() {
+            self.sounds.message = Some(e);
         }
         if self.save_due.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.save_settings_now();
@@ -268,10 +349,24 @@ impl eframe::App for App {
                 {
                     self.tab = Tab::Settings;
                 }
+                let on = self.settings.visualizer;
+                let label = if on { "Ripples: on" } else { "Ripples: off" };
+                let tip = match self.visual.status() {
+                    Status::Off => "Sound ripples are off. Click (or press V) to show a ripple that follows the music playing on this PC.".to_string(),
+                    Status::Unavailable(e) => e,
+                    Status::Quiet => "Listening. Play some music and the ripples will start.".to_string(),
+                    Status::Hearing => "Hearing sound.".to_string(),
+                };
+                let resp = ui.add_sized([ui.available_width(), 32.0], egui::Button::selectable(on, label));
+                if resp.on_hover_text(tip).clicked() {
+                    self.settings.visualizer = !on;
+                    self.save_settings_soon();
+                }
             });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            self.visual.paint(ui.painter(), ui.max_rect(), self.settings.vis_color, self.settings.dark_mode);
             if !self.db.persistent {
                 ui.label(
                     egui::RichText::new(
@@ -312,7 +407,7 @@ impl eframe::App for App {
                     }
                     Tab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats)
+                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds)
                         });
                     }
                 }
@@ -334,7 +429,11 @@ fn settings_ui(
     db: &Db,
     confirm_clear: &mut bool,
     stats: &mut StatsView,
+    picker: &mut SoundPicker,
 ) {
+    if !picker.loaded {
+        picker.refresh();
+    }
     ui.add_space(12.0);
     ui.label(egui::RichText::new("Pomodoro").size(16.0));
     egui::Grid::new("pomo_settings").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
@@ -354,7 +453,88 @@ fn settings_ui(
     ui.add_space(12.0);
     ui.label(egui::RichText::new("General").size(16.0));
     ui.checkbox(&mut s.sound, "Play a sound when a timer or phase ends");
+    ui.add_enabled_ui(s.sound, |ui| {
+        let selected = if s.sound_kind == SoundKind::Custom {
+            s.sound_file.clone()
+        } else {
+            s.sound_kind.name().to_string()
+        };
+        egui::Grid::new("sound_settings").num_columns(2).spacing([20.0, 8.0]).show(ui, |ui| {
+            ui.label("Sound");
+            egui::ComboBox::from_id_salt("sound_kind").selected_text(selected).width(240.0).height(360.0).show_ui(ui, |ui| {
+                for kind in SoundKind::BUILTIN {
+                    ui.selectable_value(&mut s.sound_kind, kind, kind.name());
+                }
+                if !picker.files.is_empty() {
+                    ui.separator();
+                    ui.weak("My sounds");
+                    for name in &picker.files {
+                        let on = s.sound_kind == SoundKind::Custom && s.sound_file == *name;
+                        if ui.selectable_label(on, name).clicked() {
+                            s.sound_kind = SoundKind::Custom;
+                            s.sound_file = name.clone();
+                        }
+                    }
+                }
+            });
+            ui.end_row();
+
+            if s.sound_kind != SoundKind::Custom {
+                ui.label("Volume");
+                ui.add(egui::Slider::new(&mut s.sound_volume, 0..=100).suffix("%"));
+                ui.end_row();
+            }
+
+            ui.label("");
+            ui.horizontal(|ui| {
+                if ui.button("Preview").clicked() {
+                    sound::play(s);
+                }
+                let choosing = picker.pending.is_some();
+                if ui.add_enabled(!choosing, egui::Button::new("Add sound\u{2026}")).clicked() {
+                    picker.start();
+                }
+                if s.sound_kind == SoundKind::Custom && ui.button("Remove").clicked() {
+                    sound::remove_custom(&s.sound_file);
+                    picker.refresh();
+                    picker.message = Some(format!("Removed {}.", s.sound_file));
+                    s.sound_kind = SoundKind::Chime;
+                    s.sound_file.clear();
+                }
+            });
+            ui.end_row();
+        });
+        if picker.pending.is_some() {
+            ui::dim(ui, "Choose a file in the window that opened\u{2026}");
+        } else if let Some(m) = &picker.message {
+            ui::dim(ui, m);
+        }
+        if s.sound_kind == SoundKind::Custom {
+            ui::dim(ui, "Your sound plays at its own loudness, so the volume slider doesn't apply.");
+        }
+        ui::dim(ui, "WAV, MP3, WMA, M4A, OGG or FLAC, up to 5 MB. A copy is kept in Tempo's sounds folder.");
+        if ui.small_button("Open sounds folder").clicked() {
+            open_folder(&sound::sounds_dir());
+            picker.refresh();
+        }
+    });
     ui.checkbox(&mut s.dark_mode, "Dark mode");
+    ui.checkbox(&mut s.visualizer, "Sound ripples: ASCII waves that follow the music playing on this PC (also in the sidebar, or press V)");
+    ui.horizontal(|ui| {
+        ui.label("Ripple colour");
+        for (i, (name, [r, g, b])) in visualizer::COLORS.iter().enumerate() {
+            let color = egui::Color32::from_rgb(*r, *g, *b);
+            let text = egui::RichText::new(*name).color(if s.vis_color == i { egui::Color32::BLACK } else { color });
+            let mut button = egui::Button::new(text).stroke(egui::Stroke::new(1.5, color));
+            if s.vis_color == i {
+                button = button.fill(color);
+            }
+            if ui.add(button).clicked() {
+                s.vis_color = i;
+            }
+        }
+    });
+    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers and discarded.");
     ui.checkbox(&mut s.use_24h, "24-hour clock");
 
     ui.add_space(12.0);

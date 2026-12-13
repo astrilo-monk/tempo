@@ -2,15 +2,18 @@
 
 mod alert;
 mod app;
+mod audio;
 mod clock;
 mod db;
 mod pomodoro;
 mod settings;
+mod sound;
 mod stats;
 mod stopwatch;
 mod timer;
 mod ui;
 mod util;
+mod visualizer;
 
 /// A small ring icon for the window and taskbar, drawn in code so there is no
 /// image file to ship.
