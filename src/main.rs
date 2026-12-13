@@ -2,6 +2,7 @@
 
 mod alert;
 mod app;
+mod apps;
 mod audio;
 mod clock;
 mod db;

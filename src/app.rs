@@ -1,3 +1,4 @@
+use crate::apps::{self, AppInfo};
 use crate::clock::ClockView;
 use crate::db::Db;
 use crate::pomodoro::Pomodoro;
@@ -8,11 +9,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::stats::StatsView;
 use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
-use crate::visualizer::{self, Status, Visualizer};
+use crate::visualizer::{self, Look, Status, Style, Visualizer};
 use crate::{alert, sound, ui};
 use crate::util::fmt_bytes;
 use chrono::Local;
-use eframe::egui::{self, Color32, Key, Modifiers, vec2};
+use eframe::egui::{self, Color32, Key, Modifiers, Sense, vec2};
 use std::time::{Duration, Instant};
 
 /// What the tools need from the app while ticking or drawing.
@@ -29,6 +30,7 @@ enum Tab {
     Pomodoro,
     Stopwatch,
     Stats,
+    Ripples,
     Settings,
 }
 
@@ -48,6 +50,45 @@ pub struct App {
     confirm_clear: bool,
     sounds: SoundPicker,
     visual: Visualizer,
+    picker: AppPicker,
+}
+
+/// State of the app list on the Ripples screen.
+#[derive(Default)]
+struct AppPicker {
+    found: Vec<AppInfo>,
+    /// Set while the list is being read on its own thread.
+    pending: Option<Receiver<Vec<AppInfo>>>,
+    scanned: Option<Instant>,
+    typed: String,
+}
+
+impl AppPicker {
+    const EVERY: Duration = Duration::from_secs(2);
+
+    /// Keeps the list fresh while the screen is open.
+    fn refresh(&mut self) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(found) => self.found = found,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.pending = None;
+        }
+        if self.scanned.is_none_or(|t| t.elapsed() >= Self::EVERY) {
+            self.scanned = Some(Instant::now());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(apps::scan());
+            });
+            self.pending = Some(rx);
+        }
+    }
+
+    fn next_wake(&self) -> Duration {
+        if self.pending.is_some() { Duration::from_millis(100) } else { Self::EVERY }
+    }
 }
 
 /// State of the "add your own sound" controls in Settings.
@@ -124,6 +165,7 @@ impl App {
             confirm_clear: false,
             sounds: SoundPicker::default(),
             visual: Visualizer::default(),
+            picker: AppPicker::default(),
         }
     }
 
@@ -131,18 +173,7 @@ impl App {
         if self.themed == Some(self.settings.dark_mode) {
             return;
         }
-        let mut visuals = if self.settings.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.selection.bg_fill = ui::ACCENT;
-        visuals.selection.stroke.color = Color32::WHITE;
-        ctx.set_visuals(visuals);
-        ctx.global_style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        });
+        ui::theme(ctx, self.settings.dark_mode);
         self.themed = Some(self.settings.dark_mode);
     }
 
@@ -179,6 +210,9 @@ impl App {
             wake.push(Duration::from_millis(ms + 8));
         }
         wake.extend(self.visual.next_wake());
+        if self.tab == Tab::Ripples && self.settings.vis_only_apps {
+            wake.push(self.picker.next_wake());
+        }
         if self.sounds.pending.is_some() {
             wake.push(Duration::from_millis(200));
         }
@@ -199,7 +233,29 @@ impl App {
         self.pomodoro.on_exit(&self.db);
     }
 
-    /// Ctrl+1..5 switch tabs. Space starts or pauses the Pomodoro and stopwatch,
+    fn ripple_style(&self) -> Style {
+        Style {
+            color: self.settings.vis_color,
+            look: self.settings.vis_look,
+            dark: self.settings.dark_mode,
+            strength: self.settings.vis_strength as f32 / 100.0,
+        }
+    }
+
+    /// Short description of what the ripples are doing.
+    fn ripple_status(&self) -> String {
+        match self.visual.status() {
+            Status::Off => "Off".to_string(),
+            Status::Unavailable(_) => "Unavailable".to_string(),
+            Status::NoApps => "Tick an app to follow".to_string(),
+            Status::Quiet if self.settings.vis_only_apps => "Waiting for your apps".to_string(),
+            Status::Quiet => "Waiting for sound".to_string(),
+            Status::Hearing(Some(exe)) => format!("Following {}", apps::friendly_name(&exe)),
+            Status::Hearing(None) => "Following all sound".to_string(),
+        }
+    }
+
+    /// Ctrl+1..6 switch tabs. Space starts or pauses the Pomodoro and stopwatch,
     /// and L takes a lap, but only when you aren't typing in a text field.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
@@ -213,6 +269,7 @@ impl App {
                 (Key::Num3, Tab::Pomodoro),
                 (Key::Num4, Tab::Stopwatch),
                 (Key::Num5, Tab::Stats),
+                (Key::Num6, Tab::Ripples),
             ] {
                 if i.consume_key(Modifiers::COMMAND, key) {
                     go = Some(t);
@@ -260,7 +317,7 @@ impl eframe::App for App {
             self.stats.invalidate();
             self.banner = Some((notices.join("  "), Instant::now()));
         }
-        self.visual.sync(self.settings.visualizer, ctx);
+        self.visual.sync(self.settings.visualizer, &self.settings.source(), self.settings.vis_look, ctx);
         self.visual.tick();
         if let Some(name) = self.sounds.poll() {
             self.settings.sound_kind = SoundKind::Custom;
@@ -309,32 +366,31 @@ impl eframe::App for App {
             }
         }
 
-        egui::Panel::left("nav").exact_size(150.0).resizable(false).show(ui, |ui| {
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("Tempo").size(18.0));
-            ui.add_space(10.0);
-            for (tab, name) in [
-                (Tab::Clock, "Clock"),
-                (Tab::Timer, "Timer"),
-                (Tab::Pomodoro, "Pomodoro"),
-                (Tab::Stopwatch, "Stopwatch"),
-                (Tab::Stats, "Stats"),
+        let side = egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(10.0);
+        egui::Panel::left("nav").exact_size(172.0).resizable(false).frame(side).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                ui.painter().circle_stroke(r.center(), 9.0, egui::Stroke::new(4.0, ui::ACCENT));
+                ui.label(egui::RichText::new("Tempo").size(19.0).strong());
+            });
+            ui.add_space(14.0);
+            for (tab, icon, name) in [
+                (Tab::Clock, ui::Icon::Clock, "Clock"),
+                (Tab::Timer, ui::Icon::Timer, "Timer"),
+                (Tab::Pomodoro, ui::Icon::Pomodoro, "Pomodoro"),
+                (Tab::Stopwatch, ui::Icon::Stopwatch, "Stopwatch"),
+                (Tab::Stats, ui::Icon::Stats, "Stats"),
+                (Tab::Ripples, ui::Icon::Ripples, "Ripples"),
             ] {
-                let resp = ui.add_sized(
-                    [ui.available_width(), 32.0],
-                    egui::Button::selectable(self.tab == tab, name),
-                );
                 let running = match tab {
                     Tab::Timer => self.timers.any_running(),
                     Tab::Pomodoro => self.pomodoro.running(),
                     Tab::Stopwatch => self.stopwatch.running(),
                     _ => false,
                 };
-                if running {
-                    ui.painter()
-                        .circle_filled(resp.rect.right_center() - vec2(14.0, 0.0), 4.0, ui::BREAK);
-                }
-                if resp.clicked() {
+                if ui::nav_item(ui, icon, name, self.tab == tab, running.then_some(ui::BREAK)).clicked() {
                     self.tab = tab;
                     if tab == Tab::Stats {
                         self.stats.invalidate();
@@ -342,37 +398,48 @@ impl eframe::App for App {
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.add_space(8.0);
-                if ui
-                    .add_sized([ui.available_width(), 32.0], egui::Button::selectable(self.tab == Tab::Settings, "Settings"))
-                    .clicked()
-                {
+                if ui::nav_item(ui, ui::Icon::Settings, "Settings", self.tab == Tab::Settings, None).clicked() {
                     self.tab = Tab::Settings;
                 }
-                let on = self.settings.visualizer;
-                let label = if on { "Ripples: on" } else { "Ripples: off" };
-                let tip = match self.visual.status() {
-                    Status::Off => "Sound ripples are off. Click (or press V) to show a ripple that follows the music playing on this PC.".to_string(),
-                    Status::Unavailable(e) => e,
-                    Status::Quiet => "Listening. Play some music and the ripples will start.".to_string(),
-                    Status::Hearing => "Hearing sound.".to_string(),
-                };
-                let resp = ui.add_sized([ui.available_width(), 32.0], egui::Button::selectable(on, label));
-                if resp.on_hover_text(tip).clicked() {
-                    self.settings.visualizer = !on;
-                    self.save_settings_soon();
-                }
+                ui.add_space(8.0);
+                let status = self.ripple_status();
+                // A fixed-height slot: the sidebar lays out from the bottom up.
+                let slot = vec2(ui.available_width(), 64.0);
+                ui.allocate_ui_with_layout(slot, egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label("Ripples");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let mut on = self.settings.visualizer;
+                                    if ui::switch(ui, &mut on).on_hover_text("Press V").changed() {
+                                        self.settings.visualizer = on;
+                                        self.save_settings_soon();
+                                    }
+                                });
+                            });
+                            ui.add(egui::Label::new(egui::RichText::new(status).small().weak()).truncate());
+                        });
+                });
             });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.visual.paint(
-                ui.painter(),
-                ui.max_rect(),
-                self.settings.vis_color,
-                self.settings.dark_mode,
-                self.settings.vis_smooth,
-            );
+            // Where last frame's progress ring was, if this screen has one.
+            let anchor = ui.ctx().data_mut(|d| {
+                let a = d.get_temp::<(egui::Pos2, f32)>(ui::ring_anchor());
+                d.remove::<(egui::Pos2, f32)>(ui::ring_anchor());
+                a
+            });
+            let anchor = anchor.filter(|_| self.tab == Tab::Pomodoro);
+            // The Ripples screen shows them in its own preview instead.
+            if self.tab != Tab::Ripples {
+                self.visual.paint(ui.painter(), ui.max_rect(), self.ripple_style(), anchor);
+            }
             if !self.db.persistent {
                 ui.label(
                     egui::RichText::new(
@@ -411,6 +478,17 @@ impl eframe::App for App {
                     Tab::Stats => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env));
                     }
+                    Tab::Ripples => {
+                        if s.vis_only_apps {
+                            self.picker.refresh();
+                        }
+                        let status = self.visual.status();
+                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            ui::centered_block(ui, 560.0, |ui| {
+                                ripples_ui(ui, &mut s, &self.visual, status, &mut self.picker)
+                            });
+                        });
+                    }
                     Tab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds)
@@ -440,8 +518,8 @@ fn settings_ui(
     if !picker.loaded {
         picker.refresh();
     }
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new("Pomodoro").size(16.0));
+    ui.add_space(8.0);
+    ui::card(ui, "Pomodoro", |ui| {
     egui::Grid::new("pomo_settings").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
         for (label, value, range) in [
             ("Focus (minutes)", &mut s.focus_min, 1..=240),
@@ -455,9 +533,9 @@ fn settings_ui(
         }
     });
     ui.checkbox(&mut s.auto_advance, "Start the next phase automatically");
+    });
 
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new("General").size(16.0));
+    ui::card(ui, "General", |ui| {
     ui.checkbox(&mut s.sound, "Play a sound when a timer or phase ends");
     ui.add_enabled_ui(s.sound, |ui| {
         let selected = if s.sound_kind == SoundKind::Custom {
@@ -525,31 +603,10 @@ fn settings_ui(
         }
     });
     ui.checkbox(&mut s.dark_mode, "Dark mode");
-    ui.checkbox(&mut s.visualizer, "Sound ripples: ASCII waves that follow the music playing on this PC (also in the sidebar, or press V)");
-    ui.horizontal(|ui| {
-        ui.label("Ripple colour");
-        for (i, (name, [r, g, b])) in visualizer::COLORS.iter().enumerate() {
-            let color = egui::Color32::from_rgb(*r, *g, *b);
-            let text = egui::RichText::new(*name).color(if s.vis_color == i { egui::Color32::BLACK } else { color });
-            let mut button = egui::Button::new(text).stroke(egui::Stroke::new(1.5, color));
-            if s.vis_color == i {
-                button = button.fill(color);
-            }
-            if ui.add(button).clicked() {
-                s.vis_color = i;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Ripple style");
-        ui.selectable_value(&mut s.vis_smooth, false, "ASCII");
-        ui.selectable_value(&mut s.vis_smooth, true, "Smooth lines");
-    });
-    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers (bass, mids, treble, loudness) and discarded.");
     ui.checkbox(&mut s.use_24h, "24-hour clock");
+    });
 
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new("Storage").size(16.0));
+    ui::card(ui, "Storage", |ui| {
     let count = db.session_count();
     let size: u64 = ["", "-wal", "-shm"]
         .iter()
@@ -596,19 +653,166 @@ fn settings_ui(
         });
     }
 
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new("Keyboard shortcuts").size(16.0));
+    });
+
+    ui::card(ui, "Keyboard shortcuts", |ui| {
     egui::Grid::new("shortcuts").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
         for (keys, what) in [
-            ("Ctrl + 1 to 5", "Switch between Clock, Timer, Pomodoro, Stopwatch and Stats"),
+            ("Ctrl + 1 to 6", "Switch between the screens in the sidebar"),
             ("Space", "Start or pause the Pomodoro or stopwatch (when not typing)"),
             ("L", "Take a lap on the stopwatch"),
+            ("V", "Turn the sound ripples on or off"),
         ] {
             ui.label(egui::RichText::new(keys).monospace());
             ui::dim(ui, what);
             ui.end_row();
         }
     });
+    });
+}
+
+fn ripples_ui(
+    ui: &mut egui::Ui,
+    s: &mut Settings,
+    visual: &Visualizer,
+    status: Status,
+    picker: &mut AppPicker,
+) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Sound ripples").size(22.0).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui::switch(ui, &mut s.visualizer);
+        });
+    });
+
+    // Live preview.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
+    ui.painter().rect_filled(rect, 14.0, ui.visuals().extreme_bg_color);
+    let style = Style {
+        color: s.vis_color,
+        look: s.vis_look,
+        dark: s.dark_mode,
+        strength: s.vis_strength as f32 / 100.0,
+    };
+    visual.paint(ui.painter(), rect, style, None);
+    let message = match &status {
+        Status::Off => Some("Switch the ripples on to see them here".to_string()),
+        Status::NoApps => Some("Tick an app below".to_string()),
+        Status::Quiet => Some("Play some music".to_string()),
+        Status::Unavailable(e) => Some(e.clone()),
+        Status::Hearing(_) => None,
+    };
+    if let Some(m) = message {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            m,
+            egui::FontId::proportional(14.0),
+            ui.visuals().weak_text_color(),
+        );
+    } else if let Status::Hearing(Some(exe)) = &status {
+        ui.painter().text(
+            rect.left_top() + vec2(12.0, 10.0),
+            egui::Align2::LEFT_TOP,
+            format!("Following {}", apps::friendly_name(exe)),
+            egui::FontId::proportional(13.0),
+            ui.visuals().text_color(),
+        );
+    }
+    ui.add_space(4.0);
+
+    ui::card(ui, "Listen to", |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.vis_only_apps, false, "All sound");
+            ui.selectable_value(&mut s.vis_only_apps, true, "Only my apps");
+        });
+        if !s.vis_only_apps {
+            ui::dim(ui, "Reacts to everything this PC plays.");
+            return;
+        }
+        ui::dim(ui, "Tick the apps to react to. If two are playing, the one that started last wins.");
+        let list = apps::picker_list(&picker.found, &s.vis_apps);
+        if list.is_empty() {
+            ui::dim(ui, "No apps found yet. Open your music app and play something.");
+        }
+        for app in &list {
+            ui.horizontal(|ui| {
+                let mut ticked = s.vis_apps.contains(&app.exe);
+                if ui.checkbox(&mut ticked, &app.name).on_hover_text(&app.exe).changed() {
+                    if ticked {
+                        s.vis_apps.push(app.exe.clone());
+                    } else {
+                        s.vis_apps.retain(|e| e != &app.exe);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.playing {
+                        ui.label(egui::RichText::new("playing").small().color(ui::BREAK));
+                    } else {
+                        let state = if app.running { "open" } else { "not open" };
+                        ui.label(egui::RichText::new(state).small().weak());
+                    }
+                });
+            });
+        }
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut picker.typed)
+                    .hint_text("Not listed? Type its .exe name")
+                    .desired_width(240.0),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Add").clicked() || entered {
+                if let Some(exe) = apps::normalise_exe(&picker.typed) {
+                    if !s.vis_apps.contains(&exe) {
+                        s.vis_apps.push(exe);
+                    }
+                    picker.typed.clear();
+                }
+            }
+        });
+        ui::dim(ui, "A browser counts as one app, so all its tabs are heard. For YouTube Music on its own, use its desktop app or ytm-rs.");
+        if let Some(problem) = visual.problem() {
+            ui.label(egui::RichText::new(problem).color(ui::WARNING));
+        }
+    });
+
+    ui::card(ui, "Look", |ui| {
+        egui::Grid::new("ripple_look").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
+            ui.label("Style");
+            ui.horizontal(|ui| {
+                for look in Look::ALL {
+                    ui.selectable_value(&mut s.vis_look, look, look.name());
+                }
+            });
+            ui.end_row();
+
+            ui.label("Colour");
+            ui.horizontal(|ui| {
+                for (i, (name, low, high)) in visualizer::COLORS.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    let rgb = |c: &[u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+                    let p = ui.painter();
+                    p.circle_filled(r.center(), 10.0, rgb(low));
+                    p.circle_filled(r.center() + vec2(3.0, -3.0), 5.0, rgb(high));
+                    if s.vis_color == i {
+                        p.circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()));
+                    }
+                    if resp.on_hover_text(*name).clicked() {
+                        s.vis_color = i;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Strength");
+            ui.add(egui::Slider::new(&mut s.vis_strength, 10..=100).suffix("%"));
+            ui.end_row();
+        });
+    });
+
+    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers and discarded.");
 }
 
 /// Opens a folder in the system file manager.

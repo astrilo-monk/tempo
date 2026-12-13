@@ -1,5 +1,7 @@
+use crate::audio::Source;
 use crate::db::Db;
 use crate::sound::SoundKind;
+use crate::visualizer::Look;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -19,8 +21,13 @@ pub struct Settings {
     pub visualizer: bool,
     /// Index into `visualizer::COLORS`.
     pub vis_color: usize,
-    /// Draw the ripples as smooth lines instead of ASCII characters.
-    pub vis_smooth: bool,
+    pub vis_look: Look,
+    /// How bold the ripples are, 0 to 100.
+    pub vis_strength: u32,
+    /// React only to the apps in `vis_apps` instead of all sound.
+    pub vis_only_apps: bool,
+    /// Program names in lower case, such as `spotify.exe`.
+    pub vis_apps: Vec<String>,
     pub world_clocks: Vec<String>,
 }
 
@@ -40,7 +47,10 @@ impl Default for Settings {
             dark_mode: true,
             visualizer: false,
             vis_color: 2,
-            vis_smooth: false,
+            vis_look: Look::Glow,
+            vis_strength: 60,
+            vis_only_apps: false,
+            vis_apps: Vec::new(),
             world_clocks: vec![
                 "Europe/London".into(),
                 "America/New_York".into(),
@@ -51,6 +61,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whose sound the ripples should follow.
+    pub fn source(&self) -> Source {
+        if self.vis_only_apps {
+            Source::Apps(self.vis_apps.clone())
+        } else {
+            Source::Everything
+        }
+    }
+
     pub fn load(db: &Db) -> Self {
         let d = Self::default();
         let num = |k: &str, def: u32| {
@@ -92,7 +111,20 @@ impl Settings {
             sound_file: db.get_setting("sound_file").unwrap_or_default(),
             dark_mode: flag("dark_mode", d.dark_mode),
             visualizer: flag("visualizer", d.visualizer),
-            vis_smooth: db.get_setting("vis_style").map(|v| v == "smooth").unwrap_or(d.vis_smooth),
+            vis_look: db
+                .get_setting("vis_look")
+                .and_then(|v| Look::from_key(&v))
+                .unwrap_or(d.vis_look),
+            vis_strength: db
+                .get_setting("vis_strength")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| v.min(100))
+                .unwrap_or(d.vis_strength),
+            vis_only_apps: flag("vis_only_apps", d.vis_only_apps),
+            vis_apps: db
+                .get_setting("vis_apps")
+                .map(|v| v.split('|').filter(|s| !s.is_empty()).map(String::from).collect())
+                .unwrap_or_default(),
             vis_color: db
                 .get_setting("vis_color")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -117,7 +149,28 @@ impl Settings {
         db.set_setting("dark_mode", b(self.dark_mode));
         db.set_setting("visualizer", b(self.visualizer));
         db.set_setting("vis_color", &self.vis_color.to_string());
-        db.set_setting("vis_style", if self.vis_smooth { "smooth" } else { "ascii" });
+        db.set_setting("vis_look", self.vis_look.key());
+        db.set_setting("vis_strength", &self.vis_strength.to_string());
+        db.set_setting("vis_only_apps", b(self.vis_only_apps));
+        db.set_setting("vis_apps", &self.vis_apps.join("|"));
         db.set_setting("world_clocks", &self.world_clocks.join(","));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ripple_choices_survive_a_restart() {
+        let db = Db::open_memory().unwrap();
+        let mut s = Settings::load(&db);
+        s.vis_only_apps = true;
+        s.vis_apps = vec!["spotify.exe".into(), "youtube music.exe".into()];
+        s.vis_look = Look::Ascii;
+        s.vis_strength = 85;
+        s.save(&db);
+        assert_eq!(Settings::load(&db), s);
+        assert_eq!(s.source(), Source::Apps(s.vis_apps.clone()));
     }
 }

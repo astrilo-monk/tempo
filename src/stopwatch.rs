@@ -87,7 +87,7 @@ impl Stopwatch {
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 400.0).max(0.0) / 2.0);
                 let main = if self.running() { "Stop" } else { "Start" };
-                if ui.add_sized([90.0, 32.0], egui::Button::new(main)).clicked() {
+                if crate::ui::primary_button(ui, true, main, crate::ui::ACCENT, egui::vec2(90.0, 32.0)).clicked() {
                     if self.running() {
                         self.stop();
                     } else {
