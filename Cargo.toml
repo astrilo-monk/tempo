@@ -24,7 +24,9 @@ eframe = { version = "0.38.0", default-features = false, features = [
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_Debug"] }
+# Listens to the sound the PC is playing (WASAPI loopback) for the ripple background.
+cpal = { version = "0.18", default-features = false }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Multimedia"] }
 
 [profile.release]
 opt-level = 3
