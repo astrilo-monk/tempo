@@ -12,7 +12,8 @@ A personal desktop app for Windows and Linux, written in Rust. It has a clock, t
 - A banner and taskbar attention request when a timer or Pomodoro phase ends, plus a sound you can choose in Settings (Chime, Bell, Soft, Digital, Classic beeps, or your own sounds) with a volume control and a Preview button. Use "Add sound..." in Settings to pick a WAV, MP3, WMA, M4A, OGG or FLAC file (up to 5 MB); Tempo keeps a copy in its sounds folder, so it still works if the original moves. "Remove" deletes only that copy. On Windows the sound plays through the system audio; on Linux it needs `paplay`, `pw-play` or `aplay` installed. Timers keep running while the window is minimised.
 - The window title shows the live countdown (for example `24:31 · Focus - Compiler Design - Tempo`), and a green dot in the sidebar marks anything that is running.
 - Closing the app mid-session keeps the focus time you already put in (a session of a minute or more is saved as stopped early).
-- Keyboard shortcuts: `Ctrl+1` to `Ctrl+5` switch screens, `Space` starts or pauses the Pomodoro or stopwatch, `L` takes a lap.
+- Keyboard shortcuts: `Ctrl+1` to `Ctrl+5` switch screens, `Space` starts or pauses the Pomodoro or stopwatch, `L` takes a lap, `V` turns the sound ripples on or off.
+- **Sound ripples** (Windows): an optional background that follows whatever is playing on your PC. One wave in the middle of the window moves with the music all the time (bass sets its size, mids bend its shape, treble adds fine shimmer, loudness sets how bright it is), and strong beats send softer rings spreading outwards, like a drop in water. Draw it as ASCII characters or as smooth lines. Switch it on or off from the sidebar on any screen (or press `V`) and pick one of four neon colours in Settings (Plasma, Acid, Glacier, Ultraviolet). It listens only while switched on, records nothing (each moment of sound is reduced to bass, mids, treble and loudness numbers and discarded), adds only a couple of MB of RAM, and stops redrawing when the music stops. The bands are approximate: they show how much low, middle and high sound there is, not which instrument is playing.
 - Light on resources: it only redraws when something on screen changes, so a running timer uses almost no CPU.
 
 ## Where your data lives
@@ -92,3 +93,14 @@ cargo build --release --no-default-features --features wgpu
 ```
 cargo test
 ```
+
+## Releasing a version
+
+People who just want the app can download `tempo.exe` from the repository's Releases page. To publish one:
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub builds the app and attaches `tempo.exe` (and a zip) to a new Release a few minutes later. Windows may show a "SmartScreen" warning for apps that aren't code-signed; choose "More info", then "Run anyway".
