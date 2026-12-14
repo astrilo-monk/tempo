@@ -1,4 +1,5 @@
 use crate::app::Env;
+use crate::glance::{Glance, Tool};
 use crate::ui;
 use crate::util::{fmt_countdown, until_next_second};
 use chrono::Utc;
@@ -75,6 +76,67 @@ impl Timers {
             .min_by_key(|i| i.remaining())?;
         let name = if item.label.is_empty() { "Timer" } else { item.label.as_str() };
         Some(format!("{} · {}", fmt_countdown(item.remaining()), name))
+    }
+
+    fn soonest_running(&self) -> Option<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.running())
+            .min_by_key(|(_, i)| i.remaining())
+            .map(|(n, _)| n)
+    }
+
+    /// The running timer that finishes first, for the tray and mini timer.
+    pub fn glance(&self) -> Option<Glance> {
+        let item = &self.items[self.soonest_running()?];
+        let total = item.total.as_secs_f32().max(1.0);
+        Some(Glance {
+            tool: Tool::Timer,
+            what: "Timer".to_string(),
+            label: item.label.clone(),
+            time: fmt_countdown(item.remaining()),
+            running: true,
+            frac: (1.0 - item.remaining().as_secs_f32() / total).clamp(0.0, 1.0),
+            color: ui::ACCENT,
+        })
+    }
+
+    /// Pauses the timer that finishes first, or resumes a paused one when none
+    /// is running. Returns false when there was nothing to do.
+    pub fn toggle_active(&mut self) -> bool {
+        if let Some(n) = self.soonest_running() {
+            let item = &mut self.items[n];
+            if let Some(d) = item.deadline.take() {
+                item.paused_left = d.saturating_duration_since(Instant::now());
+            }
+            return true;
+        }
+        match self.items.iter_mut().find(|i| !i.done && !i.paused_left.is_zero()) {
+            Some(item) => {
+                item.deadline = Some(Instant::now() + item.paused_left);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stops the timer that finishes first and puts it back to its full length.
+    pub fn stop_active(&mut self) -> bool {
+        match self.soonest_running() {
+            Some(n) => {
+                let item = &mut self.items[n];
+                item.deadline = None;
+                item.paused_left = item.total;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True when there is a paused timer that could be resumed.
+    pub fn has_paused(&self) -> bool {
+        self.items.iter().any(|i| !i.done && i.deadline.is_none() && !i.paused_left.is_zero())
     }
 
     fn add(&mut self, secs: u64, label: &str, start: bool) {
@@ -306,5 +368,29 @@ fn stepper(ui: &mut Ui, value: &mut u32, max: u32, wrap: bool) {
     });
     if ui::arrow_button(ui, false).clicked() {
         *value = if *value == 0 { if wrap { max } else { 0 } } else { *value - 1 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_resume_and_stop_from_outside() {
+        let mut t = Timers::default();
+        assert!(!t.toggle_active() && !t.stop_active() && t.glance().is_none());
+        t.add(600, "Tea", true);
+        t.add(1200, "", true);
+        // The one finishing first is in charge.
+        let g = t.glance().unwrap();
+        assert_eq!(g.label, "Tea");
+        assert!(g.running);
+        assert!(t.toggle_active()); // pause Tea
+        assert!(t.has_paused());
+        assert_eq!(t.glance().unwrap().label, ""); // now the other one leads
+        assert!(t.stop_active()); // stop it: back to full length, paused
+        assert!(t.glance().is_none());
+        assert!(t.toggle_active()); // nothing running: resume a paused one
+        assert!(t.glance().is_some());
     }
 }

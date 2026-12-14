@@ -1,5 +1,6 @@
 use crate::app::Env;
 use crate::db::{Db, NewSession};
+use crate::glance::{Glance, Tool};
 use crate::recovery::{HEARTBEAT, Snapshot, away_text, slept};
 use crate::review::target_line;
 use crate::routine::{Action, Editor, Routine, Step};
@@ -540,8 +541,9 @@ impl Pomodoro {
         }
     }
 
-    /// Gives up on the current phase and puts it back to the start.
-    fn cancel(&mut self, env: &mut Env) {
+    /// Gives up on the current phase and puts it back to the start. Focus time
+    /// already put in is saved as a cancelled session.
+    pub fn cancel(&mut self, env: &mut Env) {
         self.log(env.db, Outcome::Cancelled, "");
         self.reset(env.settings);
     }
@@ -569,6 +571,33 @@ impl Pomodoro {
         } else if self.phase != Phase::Focus || !self.label.trim().is_empty() {
             self.start();
         }
+    }
+
+    /// What the tray and mini timer show, while a phase is running or paused
+    /// part-way.
+    pub fn glance(&self) -> Option<Glance> {
+        if !self.running() && self.untouched() {
+            return None;
+        }
+        let frac = if self.total.is_zero() {
+            0.0
+        } else {
+            (self.elapsed().as_secs_f32() / self.total.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let color = match self.phase {
+            Phase::Focus => ui::ACCENT,
+            Phase::Short => ui::BREAK,
+            Phase::Long => ui::LONG_BREAK,
+        };
+        Some(Glance {
+            tool: Tool::Pomodoro,
+            what: self.phase.name().to_string(),
+            label: if self.phase == Phase::Focus { self.label.trim().to_string() } else { String::new() },
+            time: fmt_countdown(self.remaining()),
+            running: self.running(),
+            frac,
+            color,
+        })
     }
 
     /// When the display next needs to change, if a countdown is running.
@@ -940,6 +969,24 @@ impl Pomodoro {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glance_follows_the_session() {
+        let s = Settings::default();
+        let mut p = Pomodoro::new(&s);
+        assert!(p.glance().is_none(), "untouched: nothing to show");
+        p.label = "Maths".into();
+        p.toggle();
+        let g = p.glance().unwrap();
+        assert!(g.running);
+        assert_eq!((g.what.as_str(), g.label.as_str()), ("Focus", "Maths"));
+        p.toggle();
+        assert!(!p.glance().unwrap().running, "paused part-way still shows");
+        let db = Db::open_memory().unwrap();
+        let mut notices = Vec::new();
+        p.cancel(&mut env(&db, &s, &mut notices));
+        assert!(p.glance().is_none(), "cancel goes back to untouched");
+    }
 
     #[test]
     fn cycle_to_long_break() {
