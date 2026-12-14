@@ -77,7 +77,8 @@ pub fn ui(
         Status::NoApps => Some("Tick an app below".to_string()),
         Status::Quiet(Some(why)) => Some(why.clone()),
         Status::Quiet(None) if s.vis_only_apps => Some("Your app is silent. Is it paused or muted?".to_string()),
-        Status::Quiet(None) => Some("Play some music".to_string()),
+        // Not over a wave that is still settling.
+        Status::Quiet(None) => (!visual.animating()).then(|| "Play some music".to_string()),
         Status::Unavailable(e) => Some(e.clone()),
         Status::Hearing(_) => None,
     };
