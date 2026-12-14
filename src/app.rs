@@ -349,6 +349,7 @@ impl App {
         });
         if let Some(t) = go {
             self.tab = t;
+            self.pomodoro.refresh_today();
             if t == Tab::Stats {
                 self.stats.invalidate();
             }
@@ -458,6 +459,7 @@ impl eframe::App for App {
                 };
                 if ui::nav_item(ui, icon, name, self.tab == tab, running.then_some(ui::BREAK)).clicked() {
                     self.tab = tab;
+                    self.pomodoro.refresh_today();
                     if tab == Tab::Stats {
                         self.stats.invalidate();
                     }
@@ -542,7 +544,7 @@ impl eframe::App for App {
                     Tab::Pomodoro => self.pomodoro.ui(ui, &mut env, &mut s),
                     Tab::Stopwatch => self.stopwatch.ui(ui, &mut env),
                     Tab::Stats => {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env));
+                        egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env, &mut s));
                     }
                     Tab::Ripples => {
                         if s.vis_only_apps {
@@ -602,6 +604,7 @@ fn settings_ui(
     });
     ui.checkbox(&mut s.auto_advance, "Start the next phase automatically");
     ui.checkbox(&mut s.ask_note, "Offer a note when a focus session ends");
+    crate::review::target_setting(ui, &mut s.focus_target_min);
     });
 
     ui::card(ui, "General", |ui| {

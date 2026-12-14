@@ -1,5 +1,7 @@
 use crate::app::Env;
 use crate::db::Session;
+use crate::review::DayReview;
+use crate::settings::Settings;
 use crate::session::Outcome;
 use crate::ui;
 use crate::util::fmt_total;
@@ -111,6 +113,12 @@ pub fn to_csv(sessions: &[Session]) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Day,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Range {
     Week,
     Month,
@@ -177,13 +185,15 @@ pub struct StatsView {
     view: Option<View>,
     message: Option<String>,
     search: String,
+    page: Page,
+    day: DayReview,
     /// A session whose note was asked to be edited.
     pub edit_note: Option<Session>,
 }
 
 impl Default for StatsView {
     fn default() -> Self {
-        Self { kind: "all", range: Range::Week, cache: None, view: None, message: None, search: String::new(), edit_note: None }
+        Self { kind: "all", range: Range::Week, cache: None, view: None, message: None, search: String::new(), edit_note: None, page: Page::Day, day: DayReview::default() }
     }
 }
 
@@ -199,10 +209,32 @@ impl StatsView {
         self.invalidate();
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, env: &mut Env) {
+    pub fn ui(&mut self, ui: &mut Ui, env: &mut Env, s: &mut Settings) {
         let today = Local::now().date_naive();
 
         ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.page, Page::Day, "Day review");
+            ui.selectable_value(&mut self.page, Page::History, "History and trends");
+        });
+        ui.add_space(6.0);
+        if self.cache.is_none() {
+            self.cache = Some(env.db.sessions_since(0));
+            self.view = None;
+        }
+        if self.page == Page::Day {
+            let (mut edit, mut delete) = (None, None);
+            let sessions = self.cache.as_deref().unwrap_or(&[]);
+            self.day.ui(ui, s, sessions, today, &mut edit, &mut delete);
+            if edit.is_some() {
+                self.edit_note = edit;
+            }
+            if let Some(id) = delete {
+                env.db.delete_session(id);
+                self.invalidate();
+            }
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label("Show");
             for (key, name) in [("all", "All"), ("pomodoro", "Pomodoro"), ("timer", "Timer"), ("stopwatch", "Stopwatch")] {
@@ -215,10 +247,6 @@ impl StatsView {
         });
         ui.add_space(8.0);
 
-        if self.cache.is_none() {
-            self.cache = Some(env.db.sessions_since(0));
-            self.view = None;
-        }
         let query = self.search.trim().to_lowercase();
         let key = (self.kind, self.range, today, query.clone());
         if self.view.as_ref().map(|v| v.key != key).unwrap_or(true) {

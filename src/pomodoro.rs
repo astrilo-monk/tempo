@@ -1,10 +1,11 @@
 use crate::app::Env;
 use crate::db::{Db, NewSession};
+use crate::review::target_line;
 use crate::session::Outcome;
 use crate::settings::Settings;
 use crate::ui;
 use crate::util::{fmt_countdown, until_next_second};
-use chrono::Utc;
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use eframe::egui::{self, Ui};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,8 @@ pub struct Pomodoro {
     interrupting: Option<Interrupt>,
     /// A session that has just ended and could use a note.
     note_for: Option<i64>,
+    /// Focus time already recorded today, read once until something changes.
+    today: Option<(NaiveDate, i64)>,
 }
 
 impl Pomodoro {
@@ -115,6 +118,7 @@ impl Pomodoro {
             recent_dirty: true,
             interrupting: None,
             note_for: None,
+            today: None,
         }
     }
 
@@ -125,6 +129,31 @@ impl Pomodoro {
     /// The session waiting for a note, if one has just ended.
     pub fn take_note_request(&mut self) -> Option<i64> {
         self.note_for.take()
+    }
+
+    /// History may have changed: read today's total again.
+    pub fn refresh_today(&mut self) {
+        self.today = None;
+    }
+
+    /// Focus time today, counting the session in progress.
+    fn focus_today(&mut self, db: &Db) -> i64 {
+        let day = Local::now().date_naive();
+        let recorded = match self.today {
+            Some((d, secs)) if d == day => secs,
+            _ => {
+                let midnight = day
+                    .and_hms_opt(0, 0, 0)
+                    .and_then(|t| Local.from_local_datetime(&t).earliest())
+                    .map(|t| t.timestamp())
+                    .unwrap_or(0);
+                let secs = db.focus_secs_since(midnight);
+                self.today = Some((day, secs));
+                secs
+            }
+        };
+        let live = if self.phase == Phase::Focus { self.elapsed().as_secs() as i64 } else { 0 };
+        recorded + live
     }
 
     fn remaining(&self) -> Duration {
@@ -202,6 +231,7 @@ impl Pomodoro {
 
     fn reset(&mut self, s: &Settings) {
         self.recent_dirty = true;
+        self.today = None;
         self.interrupting = None;
         self.enter(self.phase, s, false);
     }
@@ -245,6 +275,7 @@ impl Pomodoro {
             self.note_for = self.log(env.db, Outcome::Completed, "");
         }
         self.recent_dirty = true;
+        self.today = None;
         self.interrupting = None;
         let counted = done && counts_as_session(was, how == End::RanOut, self.elapsed());
         let (next, cycle) = next_phase(was, self.cycle, s.sessions_before_long, counted);
@@ -344,6 +375,10 @@ impl Pomodoro {
                 format!("{} of {} focus sessions done", self.cycle.min(total), total)
             };
             ui::dim(ui, &caption);
+            let done = self.focus_today(env.db);
+            if let Some((text, _)) = target_line(done, s.focus_target_min) {
+                ui::dim(ui, &format!("Today: {text}"));
+            }
         });
         ui.add_space(6.0);
 

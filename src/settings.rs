@@ -12,6 +12,8 @@ pub struct Settings {
     pub auto_advance: bool,
     /// Offer to add a note when a focus session ends.
     pub ask_note: bool,
+    /// Daily focus target in minutes. Zero means none.
+    pub focus_target_min: u32,
     pub use_24h: bool,
     pub sound: bool,
     pub sound_kind: SoundKind,
@@ -42,6 +44,7 @@ impl Default for Settings {
             sessions_before_long: 4,
             auto_advance: true,
             ask_note: true,
+            focus_target_min: 0,
             use_24h: true,
             sound: true,
             sound_kind: SoundKind::Chime,
@@ -101,6 +104,7 @@ impl Settings {
             sessions_before_long: num("sessions_before_long", d.sessions_before_long),
             auto_advance: flag("auto_advance", d.auto_advance),
             ask_note: flag("ask_note", d.ask_note),
+            focus_target_min: num("focus_target_min", 0),
             use_24h: flag("use_24h", d.use_24h),
             sound: flag("sound", d.sound),
             sound_kind: db
@@ -142,6 +146,7 @@ impl Settings {
         let b = |v: bool| if v { "1" } else { "0" };
         db.set_setting("focus_min", &self.focus_min.to_string());
         db.set_setting("ask_note", b(self.ask_note));
+        db.set_setting("focus_target_min", &self.focus_target_min.to_string());
         db.set_setting("short_min", &self.short_min.to_string());
         db.set_setting("long_min", &self.long_min.to_string());
         db.set_setting("sessions_before_long", &self.sessions_before_long.to_string());

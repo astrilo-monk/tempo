@@ -212,6 +212,18 @@ impl Db {
         out
     }
 
+    /// Focus time recorded since `since`.
+    pub fn focus_secs_since(&self, since: i64) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(duration_secs), 0) FROM sessions
+                 WHERE kind = 'pomodoro' AND started_at >= ?1",
+                params![since],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
     /// Most recently used labels for a kind of session, newest first. Labels that
     /// differ only in capitalisation count as one and show their latest spelling.
     pub fn recent_labels(&self, kind: &str, limit: usize) -> Vec<String> {
