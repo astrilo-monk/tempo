@@ -1,14 +1,16 @@
 use crate::app::Env;
 use crate::db::{Db, NewSession};
+use crate::recovery::{HEARTBEAT, Snapshot, away_text, slept};
 use crate::review::target_line;
 use crate::routine::{Action, Editor, Routine, Step};
 use crate::session::Outcome;
 use crate::settings::Settings;
+use crate::stats::clock_time;
 use crate::ui;
-use crate::util::{fmt_countdown, until_next_second};
+use crate::util::{fmt_countdown, fmt_total, until_next_second};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use eframe::egui::{self, Ui};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
@@ -88,6 +90,23 @@ struct Manager {
     saved: Vec<Routine>,
 }
 
+/// A session waiting for you to decide what happened to it.
+struct Recovery {
+    snap: Snapshot,
+    /// Set if you correct the focused time.
+    minutes: Option<u32>,
+    /// The computer slept while Tempo was open, as opposed to Tempo closing.
+    slept: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Resume,
+    Complete,
+    Unfinished,
+    Discard,
+}
+
 /// The "I was interrupted" box.
 struct Interrupt {
     reason: String,
@@ -119,6 +138,14 @@ pub struct Pomodoro {
     today: Option<(NaiveDate, i64)>,
     run: Option<Run>,
     manager: Option<Manager>,
+    recovery: Option<Recovery>,
+    /// This window looks after the saved copy of the open session.
+    keeper: bool,
+    saved: Option<(Snapshot, Instant)>,
+    /// Last time the running countdown was looked at, and how far it was.
+    seen: Option<(Instant, SystemTime, Duration)>,
+    /// When a recovered session really ended.
+    ended_at: Option<i64>,
 }
 
 impl Pomodoro {
@@ -139,6 +166,11 @@ impl Pomodoro {
             today: None,
             run: None,
             manager: None,
+            recovery: None,
+            keeper: false,
+            saved: None,
+            seen: None,
+            ended_at: None,
         }
     }
 
@@ -255,16 +287,257 @@ impl Pomodoro {
             kind: "pomodoro",
             label: &self.label,
             started_at: self.started_unix,
-            ended_at: Utc::now().timestamp(),
+            ended_at: self.ended_at.unwrap_or_else(|| Utc::now().timestamp()),
             duration_secs: elapsed.as_secs() as i64,
             outcome,
             reason,
         })
     }
 
-    /// Called when the app closes: keeps the focus time you already put in.
-    pub fn on_exit(&self, db: &Db) {
-        self.log(db, Outcome::Abandoned, "");
+    /// Called when the app closes. The open session is saved so you can decide
+    /// about it next time. If it can't be saved, the time is logged instead.
+    pub fn on_exit(&mut self, db: &Db) {
+        if !self.keeper {
+            self.log(db, Outcome::Abandoned, "");
+        } else if self.recovery.is_none() {
+            self.pause();
+            self.saved = None;
+            self.persist(db);
+        }
+    }
+
+    /// Called once at start-up by the window that keeps the saved session.
+    pub fn open_saved(&mut self, db: &Db) {
+        self.keeper = true;
+        let Some(snap) = db.load_active() else { return };
+        // Under a minute on a single session isn't worth asking about.
+        if snap.routine.is_empty() && snap.elapsed_secs < MIN_COUNTED.as_secs() as i64 {
+            db.clear_active();
+        } else {
+            self.recovery = Some(Recovery { snap, minutes: None, slept: false });
+        }
+    }
+
+    /// Whether there is something that would be worth recovering.
+    fn tracked(&self) -> bool {
+        self.run.is_some() || (self.phase == Phase::Focus && !self.untouched())
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let run = self.run.as_ref();
+        Snapshot {
+            phase: match self.phase {
+                Phase::Focus => "focus",
+                Phase::Short => "short",
+                Phase::Long => "long",
+            }
+            .into(),
+            label: self.label.clone(),
+            started_unix: self.started_unix,
+            total_secs: self.total.as_secs() as i64,
+            elapsed_secs: self.elapsed().as_secs() as i64,
+            running: self.running(),
+            seen_unix: Utc::now().timestamp(),
+            cycle: self.cycle,
+            routine: run.map(|r| r.name.clone()).unwrap_or_default(),
+            steps: run.map(|r| Routine::encode_steps(&r.steps)).unwrap_or_default(),
+            at: run.map(|r| r.at).unwrap_or(0),
+        }
+    }
+
+    /// Writes the saved copy when the session changes, and every so often while
+    /// it runs.
+    fn persist(&mut self, db: &Db) {
+        if !self.keeper || self.recovery.is_some() {
+            return;
+        }
+        if !self.tracked() {
+            if self.saved.take().is_some() {
+                db.clear_active();
+            }
+            return;
+        }
+        let now = self.snapshot();
+        let due = self.saved.as_ref().is_none_or(|(old, at)| {
+            now.changed_from(old) || (now.running && at.elapsed() >= HEARTBEAT)
+        });
+        if due {
+            db.save_active(&now);
+            self.saved = Some((now, Instant::now()));
+        }
+    }
+
+    /// Stops the countdown and asks, if the computer slept since the last look.
+    fn check_for_sleep(&mut self) {
+        if !self.running() || !self.tracked() {
+            self.seen = None;
+            return;
+        }
+        let wall = SystemTime::now();
+        if let Some((steady, then, elapsed)) = self.seen {
+            if slept(steady.elapsed(), wall.duration_since(then).unwrap_or_default()) {
+                // Go back to what had passed before the gap.
+                self.deadline = None;
+                self.paused_left = self.total.saturating_sub(elapsed);
+                let mut snap = self.snapshot();
+                snap.seen_unix = then
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(snap.seen_unix);
+                self.seen = None;
+                self.interrupting = None;
+                self.recovery = Some(Recovery { snap, minutes: None, slept: true });
+                return;
+            }
+        }
+        self.seen = Some((Instant::now(), wall, self.elapsed()));
+    }
+
+    /// Puts the saved session back, paused, with `focused` seconds counted.
+    fn restore(&mut self, snap: &Snapshot, focused: i64) {
+        self.phase = match snap.phase.as_str() {
+            "short" => Phase::Short,
+            "long" => Phase::Long,
+            _ => Phase::Focus,
+        };
+        self.label = snap.label.clone();
+        self.started_unix = snap.started_unix;
+        self.total = Duration::from_secs(snap.total_secs.max(0) as u64);
+        self.paused_left = self.total.saturating_sub(Duration::from_secs(focused.max(0) as u64));
+        self.deadline = None;
+        self.cycle = snap.cycle;
+        let steps = Routine::decode_steps(&snap.steps);
+        self.run = (snap.at < steps.len())
+            .then(|| Run { name: snap.routine.clone(), steps, at: snap.at });
+    }
+
+    fn recover(&mut self, choice: Choice, env: &mut Env) {
+        let Some(r) = self.recovery.take() else { return };
+        let focused = r.minutes.map_or(r.snap.elapsed_secs, |m| m as i64 * 60);
+        self.restore(&r.snap, focused);
+        match choice {
+            // A step never started stays that way until you press Start.
+            Choice::Resume if r.snap.unstarted() => {}
+            Choice::Resume => self.start(),
+            Choice::Complete => {
+                // Recorded as ending when it was last seen, and the next phase waits.
+                self.ended_at = Some(r.snap.seen_unix);
+                let settings = Settings { auto_advance: false, ..env.settings.clone() };
+                let mut quiet = Env { db: env.db, settings: &settings, notices: env.notices };
+                self.finish(&mut quiet, End::Finished);
+                self.ended_at = None;
+            }
+            Choice::Unfinished => {
+                self.ended_at = Some(r.snap.seen_unix);
+                self.log(env.db, Outcome::Abandoned, "");
+                self.ended_at = None;
+                self.reset(env.settings);
+            }
+            Choice::Discard => {
+                self.run = None;
+                self.recent_dirty = true;
+                self.enter(Phase::Focus, env.settings, false);
+            }
+        }
+        self.today = None;
+        // Force the saved copy to match, or go.
+        self.saved = None;
+        if self.keeper {
+            env.db.clear_active();
+        }
+        self.persist(env.db);
+    }
+
+    /// The choice about a recovered session. Drawn on whichever screen is open,
+    /// and it stays until answered.
+    pub fn recovery_box(&mut self, ctx: &egui::Context, env: &mut Env) {
+        let Some(r) = self.recovery.as_mut() else { return };
+        let mut choice = None;
+        if r.snap.unstarted() {
+            // A routine waiting at a step that was never started.
+            egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(egui::RichText::new("Continue your routine?").size(18.0));
+                let steps = Routine::decode_steps(&r.snap.steps).len();
+                ui.label(format!("{}: step {} of {steps} is next.", r.snap.routine, r.snap.at + 1));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let size = egui::vec2(90.0, 30.0);
+                    if ui::primary_button(ui, true, "Continue", ui::ACCENT, size).clicked() {
+                        choice = Some(Choice::Resume);
+                    }
+                    if ui.button("End routine").clicked() {
+                        choice = Some(Choice::Discard);
+                    }
+                });
+            });
+            if let Some(c) = choice {
+                self.recover(c, env);
+            }
+            return;
+        }
+        egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new("You have an unfinished session").size(18.0));
+            let focus = r.snap.phase == "focus";
+            let task = if !focus {
+                format!("Break in routine \"{}\"", r.snap.routine)
+            } else if r.snap.label.trim().is_empty() {
+                "Focus".to_string()
+            } else {
+                r.snap.label.trim().to_string()
+            };
+            ui.label(egui::RichText::new(task).strong());
+            ui.label(format!(
+                "{} of {} done, started {}.",
+                fmt_total(r.snap.elapsed_secs),
+                fmt_total(r.snap.total_secs),
+                clock_time(r.snap.started_unix, "%a %H:%M")
+            ));
+            ui::dim(ui, if r.slept {
+                "Your computer slept, or its clock changed, while the timer was running. That time hasn't been counted."
+            } else {
+                "Tempo closed while this was open. Time since then hasn't been counted."
+            });
+            ui::dim(ui, &format!(
+                "Last seen {}. {}",
+                clock_time(r.snap.seen_unix, "%a %H:%M"),
+                away_text(Utc::now().timestamp(), r.snap.seen_unix)
+            ));
+            let most = (r.snap.total_secs / 60).max(0) as u32;
+            let mut minutes = r.minutes.unwrap_or((r.snap.elapsed_secs / 60) as u32);
+            if focus {
+                ui.horizontal(|ui| {
+                    ui.label("Time you really focused");
+                    if ui.add(egui::DragValue::new(&mut minutes).range(0..=most).suffix(" min")).changed() {
+                        r.minutes = Some(minutes);
+                    }
+                });
+            }
+            let focused = r.minutes.map_or(r.snap.elapsed_secs, |m| m as i64 * 60);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let size = egui::vec2(80.0, 30.0);
+                if ui::primary_button(ui, focused < r.snap.total_secs, "Resume", ui::ACCENT, size).clicked() {
+                    choice = Some(Choice::Resume);
+                }
+                if focus {
+                    let enough = focused >= MIN_COUNTED.as_secs() as i64;
+                    if ui.add_enabled(enough, egui::Button::new("Save as completed")).clicked() {
+                        choice = Some(Choice::Complete);
+                    }
+                    if ui.add_enabled(enough, egui::Button::new("Save as unfinished")).clicked() {
+                        choice = Some(Choice::Unfinished);
+                    }
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(Choice::Discard);
+                }
+            });
+        });
+        if let Some(c) = choice {
+            self.recover(c, env);
+        }
     }
 
     /// Gives up on the current phase and puts it back to the start.
@@ -288,6 +561,9 @@ impl Pomodoro {
     /// Start or pause (the keyboard shortcut). Won't start a focus session
     /// without a task, same as the button.
     pub fn toggle(&mut self) {
+        if self.interrupting.is_some() || self.recovery.is_some() {
+            return;
+        }
         if self.running() {
             self.pause();
         } else if self.phase != Phase::Focus || !self.label.trim().is_empty() {
@@ -348,6 +624,14 @@ impl Pomodoro {
     }
 
     pub fn tick(&mut self, env: &mut Env) {
+        if self.recovery.is_some() {
+            return;
+        }
+        // Before the deadline check: time asleep must not finish a session.
+        self.check_for_sleep();
+        if self.recovery.is_some() {
+            return;
+        }
         if let Some(d) = self.deadline {
             if Instant::now() >= d {
                 self.finish(env, End::RanOut);
@@ -356,6 +640,7 @@ impl Pomodoro {
             // Picked up a changed duration from Settings.
             self.enter(self.phase, env.settings, false);
         }
+        self.persist(env.db);
     }
 
     pub fn ui(&mut self, ui: &mut Ui, env: &mut Env, s: &mut Settings) {
@@ -371,10 +656,18 @@ impl Pomodoro {
         let session_started = self.phase == Phase::Focus && !self.untouched();
         let needs_task = self.phase == Phase::Focus && self.label.trim().is_empty();
 
+        // Top right, where it can be seen without scrolling.
+        let corner = egui::Rect::from_min_size(
+            ui.max_rect().right_top() + egui::vec2(-100.0, 4.0),
+            egui::vec2(92.0, 26.0),
+        );
         ui.vertical_centered(|ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(self.phase.name()).color(color).size(16.0));
         });
+        if ui.put(corner, egui::Button::new("Routines...")).clicked() {
+            self.manager = Some(Manager { editor: Editor::default(), saved: env.db.routines() });
+        }
         ui.add_space(4.0);
 
         // 1. What are you working on?
@@ -511,6 +804,8 @@ impl Pomodoro {
         }
         self.interrupt_box(ui, env);
         self.routines_window(ui, env);
+        // A press just now is saved straight away, not at the next look.
+        self.persist(env.db);
         if needs_task && !self.running() {
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -572,9 +867,6 @@ impl Pomodoro {
         ui.vertical_centered(|ui| {
             if self.running() || session_started {
                 ui::dim(ui, "Changes apply from the next phase.");
-            }
-            if ui.button("Routines...").clicked() {
-                self.manager = Some(Manager { editor: Editor::default(), saved: env.db.routines() });
             }
         });
     }
@@ -718,6 +1010,120 @@ mod tests {
         assert!(p.run.is_none());
         assert_eq!(p.total, phase_len(Phase::Focus, &settings));
         assert_eq!(env.notices.len(), 1);
+    }
+
+    fn env<'a>(db: &'a Db, settings: &'a Settings, notices: &'a mut Vec<String>) -> Env<'a> {
+        Env { db, settings, notices }
+    }
+
+    /// Runs a session, "crashes", and opens Tempo again.
+    fn crashed_after(minutes: u64, db: &Db) -> Pomodoro {
+        let mut p = started(minutes);
+        p.keeper = true;
+        p.start();
+        p.persist(db);
+        let mut again = Pomodoro::new(&Settings::default());
+        again.open_saved(db);
+        again
+    }
+
+    #[test]
+    fn a_crashed_session_is_offered_and_waits() {
+        let db = Db::open_memory().unwrap();
+        let mut p = crashed_after(10, &db);
+        assert!(p.recovery.is_some() && !p.running());
+        p.toggle(); // the space bar must not start anything
+        assert!(!p.running());
+        assert!(db.sessions_since(0).is_empty());
+        assert!(db.load_active().is_some(), "kept until you choose");
+    }
+
+    #[test]
+    fn each_recovery_choice() {
+        let settings = Settings::default();
+        for choice in [Choice::Resume, Choice::Complete, Choice::Unfinished, Choice::Discard] {
+            let db = Db::open_memory().unwrap();
+            let mut notices = Vec::new();
+            let mut p = crashed_after(10, &db);
+            p.recover(choice, &mut env(&db, &settings, &mut notices));
+            let logged = db.sessions_since(0);
+            assert!(p.recovery.is_none());
+            match choice {
+                Choice::Resume => {
+                    assert!(p.running() && logged.is_empty());
+                    assert!(p.elapsed().as_secs().abs_diff(600) <= 1);
+                    assert!(db.load_active().is_some());
+                }
+                Choice::Complete | Choice::Unfinished => {
+                    let want = if choice == Choice::Complete { Outcome::Completed } else { Outcome::Abandoned };
+                    assert_eq!((logged[0].outcome, logged[0].duration_secs), (want, 600));
+                    assert!(!p.running() && db.load_active().is_none());
+                }
+                Choice::Discard => {
+                    assert!(logged.is_empty() && !p.running() && db.load_active().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_focused_time_can_be_corrected() {
+        let db = Db::open_memory().unwrap();
+        let settings = Settings::default();
+        let mut notices = Vec::new();
+        let mut p = crashed_after(10, &db);
+        p.recovery.as_mut().unwrap().minutes = Some(4);
+        p.recover(Choice::Complete, &mut env(&db, &settings, &mut notices));
+        assert_eq!(db.sessions_since(0)[0].duration_secs, 240);
+    }
+
+    #[test]
+    fn an_unstarted_routine_step_is_not_started_for_you() {
+        let db = Db::open_memory().unwrap();
+        let settings = Settings::default();
+        let mut notices = Vec::new();
+        let routine = Routine { id: 1, name: "Deep".into(), steps: vec![Step { focus: true, minutes: 50 }], repeat: 2 };
+        let mut p = Pomodoro::new(&settings);
+        p.keeper = true;
+        p.start_routine(&routine, &settings);
+        // The second step, after the first was run.
+        p.start();
+        p.finish(&mut env(&db, &settings, &mut notices), End::Finished);
+        p.pause();
+        p.paused_left = p.total;
+        p.persist(&db);
+        let mut again = Pomodoro::new(&settings);
+        again.open_saved(&db);
+        again.recover(Choice::Resume, &mut env(&db, &settings, &mut notices));
+        assert!(again.run.is_some() && !again.running() && again.untouched());
+    }
+
+    #[test]
+    fn closing_keeps_the_session_for_next_time() {
+        let db = Db::open_memory().unwrap();
+        let mut p = started(10);
+        p.keeper = true;
+        p.start();
+        p.on_exit(&db);
+        assert!(db.sessions_since(0).is_empty());
+        let saved = db.load_active().unwrap();
+        assert!(!saved.running && saved.elapsed_secs.abs_diff(600) <= 1);
+    }
+
+    #[test]
+    fn time_asleep_is_not_counted() {
+        let db = Db::open_memory().unwrap();
+        let settings = Settings::default();
+        let mut notices = Vec::new();
+        let mut p = started(10);
+        p.start();
+        // The last look was an hour ago, and by now the deadline has passed.
+        p.seen = Some((Instant::now(), SystemTime::now() - Duration::from_secs(3600), Duration::from_secs(600)));
+        p.deadline = Some(Instant::now());
+        p.tick(&mut env(&db, &settings, &mut notices));
+        assert!(p.recovery.is_some() && !p.running());
+        assert_eq!(p.elapsed(), Duration::from_secs(600));
+        assert!(db.sessions_since(0).is_empty() && notices.is_empty());
     }
 
     #[test]

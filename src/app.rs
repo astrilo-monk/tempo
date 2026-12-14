@@ -165,9 +165,12 @@ impl SoundPicker {
 }
 
 impl App {
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: Db, primary: bool) -> Self {
         let settings = Settings::load(&db);
-        let pomodoro = Pomodoro::new(&settings);
+        let mut pomodoro = Pomodoro::new(&settings);
+        if primary {
+            pomodoro.open_saved(&db);
+        }
         Self {
             db,
             settings,
@@ -576,6 +579,12 @@ impl eframe::App for App {
                 self.banner = Some((notices.join("  "), Instant::now()));
             }
         });
+        let mut notices = Vec::new();
+        let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
+        self.pomodoro.recovery_box(ui.ctx(), &mut env);
+        if !notices.is_empty() {
+            self.banner = Some((notices.join("  "), Instant::now()));
+        }
         self.collect_note_requests();
         self.note_box(ui.ctx());
     }

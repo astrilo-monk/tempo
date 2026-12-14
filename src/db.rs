@@ -1,3 +1,4 @@
+use crate::recovery::Snapshot;
 use crate::routine::Routine;
 use crate::session::Outcome;
 use chrono::Utc;
@@ -94,6 +95,13 @@ impl Db {
                 name TEXT NOT NULL,
                 steps TEXT NOT NULL,
                 repeat INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS active_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                phase TEXT NOT NULL, label TEXT NOT NULL,
+                started INTEGER NOT NULL, total INTEGER NOT NULL, elapsed INTEGER NOT NULL,
+                running INTEGER NOT NULL, seen INTEGER NOT NULL, cycle INTEGER NOT NULL,
+                routine TEXT NOT NULL, steps TEXT NOT NULL, step INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -251,6 +259,48 @@ impl Db {
         let _ = self
             .conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![id]);
+    }
+
+    /// Keeps the open session, replacing the previous copy.
+    pub fn save_active(&self, s: &Snapshot) {
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO active_session
+                (id, phase, label, started, total, elapsed, running, seen, cycle, routine, steps, step)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                s.phase, s.label, s.started_unix, s.total_secs, s.elapsed_secs, s.running,
+                s.seen_unix, s.cycle, s.routine, s.steps, s.at as i64
+            ],
+        );
+    }
+
+    pub fn load_active(&self) -> Option<Snapshot> {
+        self.conn
+            .query_row(
+                "SELECT phase, label, started, total, elapsed, running, seen, cycle, routine, steps, step
+                 FROM active_session WHERE id = 1",
+                [],
+                |r| {
+                    Ok(Snapshot {
+                        phase: r.get(0)?,
+                        label: r.get(1)?,
+                        started_unix: r.get(2)?,
+                        total_secs: r.get(3)?,
+                        elapsed_secs: r.get(4)?,
+                        running: r.get(5)?,
+                        seen_unix: r.get(6)?,
+                        cycle: r.get(7)?,
+                        routine: r.get(8)?,
+                        steps: r.get(9)?,
+                        at: r.get::<_, i64>(10)?.max(0) as usize,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn clear_active(&self) {
+        let _ = self.conn.execute("DELETE FROM active_session", []);
     }
 
     pub fn routines(&self) -> Vec<Routine> {

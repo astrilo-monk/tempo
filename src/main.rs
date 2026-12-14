@@ -7,6 +7,7 @@ mod audio;
 mod clock;
 mod db;
 mod pomodoro;
+mod recovery;
 mod review;
 mod routine;
 mod session;
@@ -47,6 +48,11 @@ fn app_icon() -> eframe::egui::IconData {
 
 fn main() -> eframe::Result {
     let db = db::Db::open_or_temporary();
+    // Only one Tempo at a time looks after the open session, so a second window
+    // never mistakes the first one's timer for a crashed one. The lock goes
+    // away by itself however the app ends.
+    let lock = std::fs::File::create(db::data_dir().join("tempo.lock")).ok();
+    let primary = db.persistent && lock.as_ref().is_some_and(|f| f.try_lock().is_ok());
     #[cfg(feature = "wgpu")]
     let renderer = eframe::Renderer::Wgpu;
     #[cfg(not(feature = "wgpu"))]
@@ -63,6 +69,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Tempo",
         options,
-        Box::new(|_cc| Ok(Box::new(app::App::new(db)))),
-    )
+        Box::new(move |_cc| Ok(Box::new(app::App::new(db, primary)))),
+    )?;
+    drop(lock);
+    Ok(())
 }
