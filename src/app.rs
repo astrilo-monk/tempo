@@ -255,7 +255,7 @@ impl App {
             wake.push(Duration::from_millis(ms + 8));
         }
         wake.extend(self.visual.next_wake());
-        if self.tab == Tab::Ripples && self.settings.vis_only_apps {
+        if self.tab == Tab::Ripples {
             wake.push(self.picker.next_wake());
         }
         if self.sounds.pending.is_some() {
@@ -536,10 +536,14 @@ impl App {
             Status::Off => "Off".to_string(),
             Status::Unavailable(_) => "Unavailable".to_string(),
             Status::NoApps => "Tick an app to follow".to_string(),
-            Status::Quiet if self.settings.vis_only_apps => "Waiting for your apps".to_string(),
-            Status::Quiet => "Waiting for sound".to_string(),
+            Status::Quiet(Some(why)) => why,
+            Status::Quiet(None) if self.settings.vis_only_apps => "Waiting for your apps".to_string(),
+            Status::Quiet(None) => "Waiting for sound".to_string(),
             Status::Hearing(Some(exe)) => format!("Following {}", apps::friendly_name(&exe)),
-            Status::Hearing(None) => "Following all sound".to_string(),
+            Status::Hearing(None) => match self.visual.device() {
+                Some(device) => format!("Hearing {device}"),
+                None => "Following all sound".to_string(),
+            },
         }
     }
 
@@ -806,9 +810,7 @@ impl eframe::App for App {
                         egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env, &mut s));
                     }
                     Tab::Ripples => {
-                        if s.vis_only_apps {
-                            self.picker.refresh();
-                        }
+                        self.picker.refresh();
                         let status = self.visual.status();
                         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                             ui::centered_block(ui, 560.0, |ui| {

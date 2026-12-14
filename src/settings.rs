@@ -39,6 +39,8 @@ pub struct Settings {
     pub vis_profiles: Vec<Profile>,
     /// React only to the apps in `vis_apps` instead of all sound.
     pub vis_only_apps: bool,
+    /// Output device to listen to when not limited to apps. Empty: default.
+    pub vis_device: String,
     /// Program names in lower case, such as `spotify.exe`.
     pub vis_apps: Vec<String>,
     pub world_clocks: Vec<String>,
@@ -81,6 +83,7 @@ impl Default for Settings {
             vis_palettes: Vec::new(),
             vis_profiles: Vec::new(),
             vis_only_apps: false,
+            vis_device: String::new(),
             vis_apps: Vec::new(),
             world_clocks: vec![
                 "Europe/London".into(),
@@ -103,7 +106,7 @@ impl Settings {
         if self.vis_only_apps {
             Source::Apps(self.vis_apps.clone())
         } else {
-            Source::Everything
+            Source::Everything(self.vis_device.clone())
         }
     }
 
@@ -263,6 +266,7 @@ impl Settings {
             },
             vis_quality: db.get_setting("vis_quality").and_then(|v| Quality::from_name(&v)).unwrap_or_default(),
             vis_only_apps: flag("vis_only_apps", d.vis_only_apps),
+            vis_device: db.get_setting("vis_device").unwrap_or_default(),
             vis_apps: db
                 .get_setting("vis_apps")
                 .map(|v| v.split('|').filter(|s| !s.is_empty()).map(String::from).collect())
@@ -309,6 +313,7 @@ impl Settings {
         db.set_setting("vis_ascii_size", &self.vis_ascii.size.to_string());
         db.set_setting("vis_ascii_columns", b(self.vis_ascii.columns));
         db.set_setting("vis_only_apps", b(self.vis_only_apps));
+        db.set_setting("vis_device", &self.vis_device);
         db.set_setting("vis_apps", &self.vis_apps.join("|"));
         db.set_setting("world_clocks", &self.world_clocks.join(","));
         db.set_setting("keep_running", b(self.keep_running));
@@ -383,6 +388,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let mut s = Settings::load(&db);
         s.vis_only_apps = true;
+        s.vis_device = "Speakers (USB)".into();
         s.vis_apps = vec!["spotify.exe".into(), "youtube music.exe".into()];
         s.vis_look = Look::Ascii;
         s.vis_strength = 85;

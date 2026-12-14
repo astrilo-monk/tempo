@@ -75,7 +75,8 @@ pub enum Status {
     Unavailable(String),
     /// "Only my apps" is chosen but none is ticked.
     NoApps,
-    Quiet,
+    /// Listening, nothing heard. Carries the reason when one is known.
+    Quiet(Option<String>),
     /// The app being followed, when listening to chosen apps.
     Hearing(Option<String>),
 }
@@ -224,6 +225,11 @@ impl Visualizer {
         self.capture.as_ref().and_then(|c| c.shared.problem())
     }
 
+    /// The output device being heard, when listening to all sound.
+    pub fn device(&self) -> Option<String> {
+        self.capture.as_ref().and_then(|c| c.shared.device())
+    }
+
     /// Advances the animation by the time since the last call.
     pub fn tick(&mut self) {
         if self.hidden {
@@ -326,7 +332,7 @@ impl Visualizer {
             None if matches!(&self.source, Source::Apps(a) if a.is_empty()) => Status::NoApps,
             None => Status::Off,
             Some(c) if c.shared.features().level > 0.05 => Status::Hearing(c.shared.following()),
-            Some(_) => Status::Quiet,
+            Some(c) => Status::Quiet(c.shared.problem()),
         }
     }
 
@@ -682,7 +688,7 @@ mod tests {
     fn off_means_no_listener_and_no_animation() {
         let ctx = egui::Context::default();
         let mut v = Visualizer::default();
-        v.sync(false, &Source::Everything, Look::Glow, Quality::Smooth, &ctx);
+        v.sync(false, &Source::default(), Look::Glow, Quality::Smooth, &ctx);
         assert_eq!(v.status(), Status::Off);
         assert!(!v.animating());
         assert!(v.next_wake().is_none());

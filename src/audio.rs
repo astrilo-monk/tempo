@@ -12,21 +12,70 @@
 //! frequency energy there is, not which instrument is playing.
 
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Number of points in the spectrum that shapes the wave, low to high.
 pub const SPECTRUM: usize = 32;
 
 /// Whose sound to listen to.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// Everything the computer plays.
-    #[default]
-    Everything,
+    /// Everything played through one output device. An empty name means
+    /// whatever Windows is using by default.
+    Everything(String),
     /// Only these programs (lower case, such as `spotify.exe`).
     Apps(Vec<String>),
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Source::Everything(String::new())
+    }
+}
+
+/// Which output to listen to: the wanted one if it is there, otherwise the
+/// default. The flag is true when the wanted one is missing.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn pick_device(wanted: &str, available: &[String], default: Option<&str>) -> Option<(String, bool)> {
+    if !wanted.is_empty() && available.iter().any(|d| d == wanted) {
+        return Some((wanted.to_string(), false));
+    }
+    default.map(|d| (d.to_string(), !wanted.is_empty()))
+}
+
+/// The names of the output devices, for the Ripples screen.
+#[cfg(windows)]
+pub fn output_devices() -> Vec<String> {
+    use cpal::traits::HostTrait;
+    let Ok(devices) = cpal::default_host().output_devices() else { return Vec::new() };
+    devices.filter_map(|d| device_name(&d)).collect()
+}
+
+#[cfg(not(windows))]
+pub fn output_devices() -> Vec<String> {
+    if std::env::var_os("TEMPO_FAKE_AUDIO").is_none() {
+        return Vec::new();
+    }
+    vec!["Speakers (made up)".into(), "Headphones (made up)".into()]
+}
+
+#[cfg(windows)]
+fn device_name(device: &cpal::Device) -> Option<String> {
+    use cpal::traits::DeviceTrait;
+    device.description().ok().map(|d| d.name().to_string())
+}
+
+/// Sound older than this is over. Windows sends nothing at all while nothing
+/// plays, so without this the last values would stay on screen.
+const STALE: Duration = Duration::from_millis(400);
+
+/// Milliseconds on a clock that only goes forward, never zero.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// What the listener last heard, as plain numbers. Every value is 0.0 to 1.0.
@@ -57,6 +106,10 @@ pub struct Shared {
     /// Nothing is on screen, so don't analyse.
     paused: AtomicBool,
     spectrum: [AtomicU32; SPECTRUM],
+    /// When sound was last analysed.
+    heard_at: AtomicU64,
+    /// The output device being listened to.
+    device: Mutex<Option<String>>,
     /// The chosen app being followed.
     following: Mutex<Option<String>>,
     /// Why a chosen app can't be heard.
@@ -83,6 +136,9 @@ impl Shared {
     /// The latest band energies. The four values are read one after another, so
     /// they can be a few milliseconds apart; that is fine for animation.
     pub fn features(&self) -> Features {
+        if self.stale() {
+            return Features::default();
+        }
         Features {
             bass: load(&self.bass),
             mids: load(&self.mids),
@@ -90,6 +146,14 @@ impl Shared {
             level: load(&self.level),
             spectrum: std::array::from_fn(|i| load(&self.spectrum[i])),
         }
+    }
+    fn stale(&self) -> bool {
+        // Zero means nothing has been heard yet.
+        let at = self.heard_at.load(Relaxed);
+        at == 0 || now_ms().saturating_sub(at) > STALE.as_millis() as u64
+    }
+    pub fn device(&self) -> Option<String> {
+        self.device.lock().ok().and_then(|d| d.clone())
     }
     pub fn set_paused(&self, paused: bool) {
         if self.paused.swap(paused, Relaxed) != paused && paused {
@@ -395,6 +459,8 @@ impl Sink {
         if s.paused() {
             return;
         }
+        let resumed = s.stale();
+        s.heard_at.store(now_ms(), Relaxed);
         store(&s.bass, f.features.bass);
         store(&s.mids, f.features.mids);
         store(&s.treble, f.features.treble);
@@ -410,7 +476,7 @@ impl Sink {
         }
         // Wake the window when sound starts after quiet.
         let loud = f.features.level > 0.03;
-        if s.loud.swap(loud, Relaxed) != loud && loud {
+        if (s.loud.swap(loud, Relaxed) != loud || resumed) && loud {
             wake = true;
         }
         if wake {
@@ -427,6 +493,17 @@ impl Sink {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_device(&self, name: Option<String>) {
+        if let Ok(mut current) = self.shared.device.lock() {
+            if *current != name {
+                *current = name;
+                self.ctx.request_repaint();
+            }
+        }
+    }
+
+    /// What is stopping sound from being heard, if anything.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_problem(&self, problem: Option<String>) {
         if let Ok(mut current) = self.shared.problem.lock() {
@@ -483,43 +560,83 @@ impl Capture {
 
 #[cfg(windows)]
 fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: mpsc::Sender<Result<(), String>>) {
-    if let Source::Apps(apps) = source {
-        crate::apps::listen(sink, control, apps, ready);
-        return;
-    }
-    let ctx = sink.ctx.clone();
-    match open_loopback(sink) {
-        Ok(stream) => {
-            let _ = ready.send(Ok(()));
-            // Sleep until the Capture is dropped. The stream keeps running meanwhile.
-            while control.recv().is_ok() {}
-            drop(stream);
+    let wanted = match source {
+        Source::Apps(apps) => return crate::apps::listen(sink, control, apps, ready),
+        Source::Everything(device) => device,
+    };
+    let _ = ready.send(Ok(()));
+    // Keep listening to the right device: it may be unplugged, come back, or
+    // Windows may switch its default. A stream that fails is reopened.
+    let mut open: Option<(cpal::Stream, String, Arc<AtomicBool>)> = None;
+    loop {
+        match find_device(&wanted) {
+            Ok((device, name, missing)) => {
+                if open.as_ref().is_some_and(|(_, n, broken)| *n != name || broken.load(Relaxed)) {
+                    open = None;
+                }
+                let mut problem = missing.then(|| format!("{wanted} isn't available, so {name} is being used."));
+                if open.is_none() {
+                    let broken = Arc::new(AtomicBool::new(false));
+                    match open_loopback(&device, sink.clone(), broken.clone()) {
+                        Ok(stream) => open = Some((stream, name.clone(), broken)),
+                        Err(e) => problem = Some(e),
+                    }
+                }
+                sink.set_device(open.as_ref().map(|(_, n, _)| n.clone()));
+                sink.set_problem(problem);
+            }
+            Err(e) => {
+                open = None;
+                sink.set_device(None);
+                sink.set_problem(Some(e));
+            }
         }
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            ctx.request_repaint();
+        // Dropping the Capture closes the channel and ends the thread.
+        match control.recv_timeout(Duration::from_secs(2)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
 
+/// The device to listen to, its name, and whether the wanted one is missing.
 #[cfg(windows)]
-fn open_loopback(sink: Sink) -> Result<cpal::Stream, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::SampleFormat;
+fn find_device(wanted: &str) -> Result<(cpal::Device, String, bool), String> {
+    use cpal::traits::HostTrait;
+    const NONE: &str = "No sound output device was found.";
 
     let host = cpal::default_host();
+    let default = host.default_output_device();
+    let default_name = default.as_ref().and_then(device_name);
+    // The full list is only needed when a particular device was chosen.
+    let devices: Vec<cpal::Device> = match host.output_devices() {
+        Ok(list) if !wanted.is_empty() => list.collect(),
+        _ => Vec::new(),
+    };
+    let names: Vec<String> = devices.iter().filter_map(device_name).collect();
+    let (name, missing) = pick_device(wanted, &names, default_name.as_deref()).ok_or(NONE)?;
+    let device = devices
+        .into_iter()
+        .find(|d| device_name(d).as_deref() == Some(name.as_str()))
+        .or(default)
+        .ok_or(NONE)?;
+    Ok((device, name, missing))
+}
+
+#[cfg(windows)]
+fn open_loopback(device: &cpal::Device, sink: Sink, broken: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+    use cpal::SampleFormat;
+    use cpal::traits::{DeviceTrait, StreamTrait};
+
     // Listening to an *output* device captures what it is playing (loopback).
-    let device = host
-        .default_output_device()
-        .ok_or("No sound output device was found.")?;
     let supported = device
         .default_output_config()
         .map_err(|e| format!("Couldn't read the sound device settings: {e}"))?;
     let config = supported.config();
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config, sink),
-        SampleFormat::I16 => build::<i16>(&device, config, sink),
-        SampleFormat::I32 => build::<i32>(&device, config, sink),
+        SampleFormat::F32 => build::<f32>(device, config, sink, broken),
+        SampleFormat::I16 => build::<i16>(device, config, sink, broken),
+        SampleFormat::I32 => build::<i32>(device, config, sink, broken),
         other => Err(format!("Unsupported sound format: {other:?}")),
     }?;
     stream.play().map_err(|e| format!("Couldn't start listening: {e}"))?;
@@ -527,7 +644,12 @@ fn open_loopback(sink: Sink) -> Result<cpal::Stream, String> {
 }
 
 #[cfg(windows)]
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, sink: Sink) -> Result<cpal::Stream, String>
+fn build<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    sink: Sink,
+    broken: Arc<AtomicBool>,
+) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + Send + 'static,
     f32: cpal::FromSample<T>,
@@ -550,7 +672,10 @@ where
                 });
                 analyzer.process(mono, |f| sink.publish(f));
             },
-            |e| eprintln!("sound listener: {e}"),
+            move |e| {
+                eprintln!("sound listener: {e}");
+                broken.store(true, Relaxed);
+            },
             None,
         )
         .map_err(|e| format!("Couldn't listen to the sound output: {e}"))
@@ -568,7 +693,13 @@ fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: 
     let _ = ready.send(Ok(()));
     let mut apps = match source {
         Source::Apps(apps) => apps,
-        Source::Everything => Vec::new(),
+        Source::Everything(device) => {
+            let devices = output_devices();
+            if let Some((name, _)) = pick_device(&device, &devices, devices.first().map(String::as_str)) {
+                sink.set_device(Some(name));
+            }
+            Vec::new()
+        }
     };
     let sr = 48_000u32;
     let mut analyzer = Analyzer::new(sr);
@@ -794,6 +925,25 @@ mod tests {
     fn silence_has_a_flat_spectrum() {
         let frames = run_samples(std::iter::repeat(0.0).take(SR as usize), SR);
         assert!(frames.iter().all(|f| f.features.spectrum == [0.0; SPECTRUM]));
+    }
+
+    #[test]
+    fn a_missing_device_falls_back_to_the_default() {
+        let have = vec!["Speakers".to_string(), "Headset".to_string()];
+        let pick = |w| pick_device(w, &have, Some("Speakers"));
+        assert_eq!(pick(""), Some(("Speakers".into(), false)));
+        assert_eq!(pick("Headset"), Some(("Headset".into(), false)));
+        assert_eq!(pick("TV"), Some(("Speakers".into(), true)));
+        assert_eq!(pick_device("TV", &[], None), None);
+    }
+
+    #[test]
+    fn old_sound_counts_as_silence() {
+        let shared = Shared::default();
+        store(&shared.level, 0.8);
+        assert_eq!(shared.features(), Features::default());
+        shared.heard_at.store(now_ms(), Relaxed);
+        assert_eq!(shared.features().level, 0.8);
     }
 
     #[test]

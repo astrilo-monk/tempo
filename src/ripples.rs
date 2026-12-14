@@ -1,6 +1,7 @@
 //! The Ripples screen: what to listen to and how it looks.
 
 use crate::apps::{self, AppInfo};
+use crate::audio;
 use crate::settings::Settings;
 use crate::style::{ASCII_SIZES, AsciiSet, COLORS, Look, MAX_CUSTOM, Quality, built_in_profiles, clean_name, readable};
 use crate::ui;
@@ -13,8 +14,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct AppPicker {
     found: Vec<AppInfo>,
+    /// Names of the output devices.
+    devices: Vec<String>,
     /// Set while the list is being read on its own thread.
-    pending: Option<Receiver<Vec<AppInfo>>>,
+    pending: Option<Receiver<(Vec<AppInfo>, Vec<String>)>>,
     scanned: Option<Instant>,
     typed: String,
     profile_name: String,
@@ -29,7 +32,7 @@ impl AppPicker {
     pub fn refresh(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(found) => self.found = found,
+                Ok((found, devices)) => (self.found, self.devices) = (found, devices),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {}
             }
@@ -39,7 +42,7 @@ impl AppPicker {
             self.scanned = Some(Instant::now());
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(apps::scan());
+                let _ = tx.send((apps::scan(), audio::output_devices()));
             });
             self.pending = Some(rx);
         }
@@ -72,7 +75,9 @@ pub fn ui(
     let message = match &status {
         Status::Off => Some("Switch the ripples on to see them here".to_string()),
         Status::NoApps => Some("Tick an app below".to_string()),
-        Status::Quiet => Some("Play some music".to_string()),
+        Status::Quiet(Some(why)) => Some(why.clone()),
+        Status::Quiet(None) if s.vis_only_apps => Some("Your app is silent. Is it paused or muted?".to_string()),
+        Status::Quiet(None) => Some("Play some music".to_string()),
         Status::Unavailable(e) => Some(e.clone()),
         Status::Hearing(_) => None,
     };
@@ -101,7 +106,11 @@ pub fn ui(
             ui.selectable_value(&mut s.vis_only_apps, true, "Only my apps");
         });
         if !s.vis_only_apps {
-            ui::dim(ui, "Reacts to everything this PC plays.");
+            ui::dim(ui, "Reacts to everything played through one output.");
+            output_device(ui, s, &picker.devices);
+            if let Some(problem) = visual.problem() {
+                ui.label(egui::RichText::new(problem).color(ui::WARNING));
+            }
             return;
         }
         ui::dim(ui, "Tick the apps to react to. If two are playing, the one that started last wins.");
@@ -312,4 +321,19 @@ fn profiles(ui: &mut egui::Ui, s: &mut Settings, picker: &mut AppPicker) {
         ui.label(egui::RichText::new(problem).color(ui::WARNING));
     }
     ui::dim(ui, "A profile keeps the style, colours, strength and ASCII options.");
+}
+
+/// Which speakers or headphones to listen to.
+fn output_device(ui: &mut egui::Ui, s: &mut Settings, devices: &[String]) {
+    const DEFAULT: &str = "Windows default";
+    ui.horizontal(|ui| {
+        ui.label("Output");
+        let shown = if s.vis_device.is_empty() { DEFAULT } else { &s.vis_device };
+        egui::ComboBox::from_id_salt("output_device").width(280.0).selected_text(shown.to_string()).show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.vis_device, String::new(), DEFAULT);
+            for device in devices {
+                ui.selectable_value(&mut s.vis_device, device.clone(), device);
+            }
+        });
+    });
 }

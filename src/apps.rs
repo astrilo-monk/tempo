@@ -64,6 +64,15 @@ pub fn normalise_exe(typed: &str) -> Option<String> {
     Some(if t.ends_with(".exe") { t } else { format!("{t}.exe") })
 }
 
+/// What to say when none of the chosen apps is open.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn not_open(chosen: &[String]) -> String {
+    match chosen {
+        [one] => format!("{} isn't open.", friendly_name(one)),
+        _ => "None of your apps is open.".to_string(),
+    }
+}
+
 /// The apps to show: everything detected, plus chosen apps that aren't open.
 /// Playing apps come first, then open ones, each in name order.
 pub fn picker_list(detected: &[AppInfo], chosen: &[String]) -> Vec<AppInfo> {
@@ -388,7 +397,7 @@ mod win {
                     .take(MAX_STREAMS)
                     .collect();
                 streams.retain(|s| wanted.iter().any(|(e, p)| **e == s.exe && *p == s.pid));
-                let mut problem = None;
+                let mut problem = wanted.is_empty().then(|| not_open(&chosen));
                 for (exe, pid) in wanted {
                     if streams.iter().any(|s| s.pid == pid) {
                         continue;
@@ -500,6 +509,12 @@ mod tests {
         assert_eq!(normalise_exe("YouTube Music"), Some("youtube music.exe".into()));
         assert_eq!(normalise_exe(""), None);
         assert_eq!(normalise_exe("a|b"), None);
+    }
+
+    #[test]
+    fn says_which_app_is_missing() {
+        assert_eq!(not_open(&["spotify.exe".into()]), "Spotify isn't open.");
+        assert_eq!(not_open(&["spotify.exe".into(), "vlc.exe".into()]), "None of your apps is open.");
     }
 
     #[test]
