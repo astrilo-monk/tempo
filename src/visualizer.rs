@@ -47,6 +47,8 @@ const ALPHA: [u8; 6] = [24, 45, 70, 95, 115, 135];
 const FRAME_AMBIENT: Duration = Duration::from_millis(50);
 /// Attack and release of the ambient style's loudness: gentle both ways.
 const CALM_T: (f32, f32) = (0.8, 1.6);
+/// The same for its spectrum: the shape moves with the music, never jumps.
+const DRIFT_T: (f32, f32) = (0.25, 0.9);
 
 /// Moves `current` towards `target` over time. Rises with the attack constant
 /// and falls with the release constant. Gives the same result however the time
@@ -102,6 +104,8 @@ pub struct Visualizer {
     level: f32,
     /// A very slowly changing loudness, for the ambient style.
     calm: f32,
+    /// A slowly changing spectrum, for the ambient style.
+    drift: [f32; SPECTRUM],
     spectrum: [f32; SPECTRUM],
     /// A short push on the main wave when a beat hits; fades quickly.
     impulse: f32,
@@ -215,6 +219,7 @@ impl Visualizer {
         if hidden {
             (self.bass, self.mids, self.treble, self.level) = (0.0, 0.0, 0.0, 0.0);
             (self.calm, self.impulse, self.spectrum) = (0.0, 0.0, [0.0; SPECTRUM]);
+            self.drift = [0.0; SPECTRUM];
             self.rings.clear();
             self.last_tick = None;
         }
@@ -261,6 +266,9 @@ impl Visualizer {
         self.calm = follow(self.calm, f.level.clamp(0.0, 1.0), dt, CALM_T);
         for (now, target) in self.spectrum.iter_mut().zip(f.spectrum) {
             *now = follow(*now, target.clamp(0.0, 1.0), dt, SPECTRUM_T);
+        }
+        for (slow, target) in self.drift.iter_mut().zip(f.spectrum) {
+            *slow = follow(*slow, target.clamp(0.0, 1.0), dt, DRIFT_T);
         }
         self.impulse *= (-dt / 0.25).exp();
 
@@ -393,7 +401,7 @@ impl Visualizer {
             Look::Ascii => self.paint_ascii(&painter, rect, center, &palette, trim(&waves, style.quality), style.ascii),
             Look::Circle => self.paint_circle(&painter, center, short, anchor.map(|a| a.1), &palette),
             Look::Spectrum => self.paint_spectrum(&painter, rect, &palette),
-            Look::Ambient => self.paint_ambient(&painter, center, short, &palette),
+            Look::Ambient => self.paint_ambient(&painter, center, short, anchor.map(|a| a.1), &palette, detail(style.quality)),
         }
     }
 
@@ -579,27 +587,62 @@ impl Visualizer {
         }
     }
 
-    /// Two or three large, soft pools of colour that drift slowly. No beats, no
-    /// sharp edges.
-    fn paint_ambient(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette) {
-        const POINTS: u32 = 48;
+    /// Large pools of colour drifting behind two soft, flowing rings. It swells
+    /// with the music but has no beats and no sharp edges.
+    fn paint_ambient(&self, painter: &Painter, center: Pos2, short: f32, around: Option<f32>, palette: &Palette, detail: usize) {
         let calm = self.calm.clamp(0.0, 1.0);
         let fade = (calm / (IDLE_LEVEL * 8.0)).min(1.0);
-        let turn = self.time * 0.12;
+        let turn = self.time * 0.16;
+
+        let points = (48 / detail) as u32;
         for (n, height) in [0.0_f32, 1.0, 0.5].into_iter().enumerate() {
             let angle = turn + n as f32 * TAU / 3.0;
-            let middle = center + Vec2::new(angle.cos(), angle.sin()) * (0.10 * short);
-            let radius = short * (0.22 + 0.10 * calm + 0.02 * (turn * 2.0 + n as f32).sin());
+            let middle = center + Vec2::new(angle.cos(), angle.sin()) * (0.18 * short);
+            let radius = short * (0.34 + 0.14 * calm + 0.03 * (turn * 2.0 + n as f32).sin());
             let mut mesh = Mesh::default();
-            mesh.colored_vertex(middle, palette.at(height, 34.0 * fade));
-            for i in 0..POINTS {
-                let t = i as f32 / POINTS as f32 * TAU;
-                mesh.colored_vertex(middle + Vec2::new(t.cos(), t.sin()) * radius, palette.at(height, 0.0));
+            mesh.colored_vertex(middle, palette.at(height, 80.0 * fade));
+            // A ring halfway out keeps the colour full before it fades away.
+            for (reach, alpha) in [(0.55, 42.0), (1.0, 0.0)] {
+                for i in 0..points {
+                    let t = i as f32 / points as f32 * TAU;
+                    mesh.colored_vertex(middle + Vec2::new(t.cos(), t.sin()) * (radius * reach), palette.at(height, alpha * fade));
+                }
             }
-            for i in 0..POINTS {
-                mesh.add_triangle(0, 1 + i, 1 + (i + 1) % POINTS);
+            for i in 0..points {
+                let j = (i + 1) % points;
+                let (a, b, c, d) = (1 + i, 1 + j, 1 + points + i, 1 + points + j);
+                mesh.add_triangle(0, a, b);
+                mesh.add_triangle(a, c, b);
+                mesh.add_triangle(b, c, d);
             }
             painter.add(Shape::mesh(mesh));
+        }
+
+        let inner = around.map_or(0.22 * short, |r| r + 0.06 * short);
+        let slow = soften(&soften(&self.drift));
+        let count = 120 / detail;
+        for ring in 0..2 {
+            let side = if ring == 0 { 1.0 } else { -1.0 };
+            let base = inner + short * (0.085 * ring as f32 + 0.05 * calm);
+            let outline: Vec<(f32, Vec2, f32)> = (0..count)
+                .map(|i| {
+                    let theta = i as f32 / count as f32 * TAU;
+                    let waves = 0.018 * (3.0 * theta + side * turn * 2.5).sin()
+                        + 0.011 * (5.0 * theta - side * turn * 1.7).sin();
+                    let radius = base + short * (waves + 0.055 * sample(&slow, height_of(theta)));
+                    (theta, Vec2::new(theta.cos(), theta.sin()), radius)
+                })
+                .collect();
+            let strength = fade * (0.55 + 0.45 * calm) * if ring == 0 { 1.0 } else { 0.65 };
+            let width = 0.05 * short;
+            Self::band(
+                painter,
+                center,
+                &outline,
+                &[(-width, 0.0), (0.0, 90.0 * strength), (width, 0.0)],
+                palette,
+            );
+            Self::line(painter, center, &outline, 0.0, 1.6, palette, 120.0 * strength);
         }
     }
 }

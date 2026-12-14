@@ -44,7 +44,7 @@ impl Look {
             Look::Lines => "The same wave in thin lines.",
             Look::Circle => "Bars around a circle, one for each slice of pitch.",
             Look::Spectrum => "A small strip of bars under the clock and timers.",
-            Look::Ambient => "Slow, faint colour that stays out of your way.",
+            Look::Ambient => "Slow, soft colour with no beats or flashes.",
             Look::Ascii => "Drawn with text characters.",
         }
     }
@@ -257,7 +257,7 @@ pub fn built_in_profiles() -> [Profile; 4] {
     let columns = Ascii { columns: true, ..Ascii::default() };
     [
         make("Everyday", Look::Glow, 2, 60, Ascii::default()),
-        make("Focus", Look::Ambient, 2, 40, Ascii::default()),
+        make("Focus", Look::Ambient, 2, 55, Ascii::default()),
         make("Party", Look::Glow, 0, 95, Ascii::default()),
         make("Terminal", Look::Ascii, 1, 75, columns),
     ]
