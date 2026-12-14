@@ -1,4 +1,5 @@
-use crate::apps::{self, AppInfo};
+use crate::apps;
+use crate::ripples::{self, AppPicker};
 use crate::clock::ClockView;
 use crate::db::{Db, Session};
 use crate::glance::{Glance, Tool};
@@ -13,11 +14,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::stats::StatsView;
 use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
-use crate::visualizer::{self, Look, Status, Style, Visualizer};
+use crate::style::Look;
+use crate::visualizer::{Status, Visualizer};
 use crate::{alert, notify, sound, startup, ui};
 use crate::util::{fmt_bytes, fmt_total};
 use chrono::Local;
-use eframe::egui::{self, Color32, Key, Modifiers, Sense, vec2};
+use eframe::egui::{self, Key, Modifiers, Sense, vec2};
 use std::time::{Duration, Instant};
 
 /// What the tools need from the app while ticking or drawing.
@@ -95,44 +97,6 @@ impl NoteDraft {
             title: format!("{task}, {}", fmt_total(s.duration_secs)),
             text: s.note.clone(),
         }
-    }
-}
-
-/// State of the app list on the Ripples screen.
-#[derive(Default)]
-struct AppPicker {
-    found: Vec<AppInfo>,
-    /// Set while the list is being read on its own thread.
-    pending: Option<Receiver<Vec<AppInfo>>>,
-    scanned: Option<Instant>,
-    typed: String,
-}
-
-impl AppPicker {
-    const EVERY: Duration = Duration::from_secs(2);
-
-    /// Keeps the list fresh while the screen is open.
-    fn refresh(&mut self) {
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(found) => self.found = found,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {}
-            }
-            self.pending = None;
-        }
-        if self.scanned.is_none_or(|t| t.elapsed() >= Self::EVERY) {
-            self.scanned = Some(Instant::now());
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(apps::scan());
-            });
-            self.pending = Some(rx);
-        }
-    }
-
-    fn next_wake(&self) -> Duration {
-        if self.pending.is_some() { Duration::from_millis(100) } else { Self::EVERY }
     }
 }
 
@@ -559,13 +523,11 @@ impl App {
         }
     }
 
-    fn ripple_style(&self) -> Style {
-        Style {
-            color: self.settings.vis_color,
-            look: self.settings.vis_look,
-            dark: self.settings.dark_mode,
-            strength: self.settings.vis_strength as f32 / 100.0,
-        }
+    /// The compact spectrum has its own strip under the clock and timers.
+    fn shows_strip(&self) -> bool {
+        self.settings.visualizer
+            && self.settings.vis_look == Look::Spectrum
+            && matches!(self.tab, Tab::Clock | Tab::Timer | Tab::Pomodoro | Tab::Stopwatch)
     }
 
     /// Short description of what the ripples are doing.
@@ -768,6 +730,22 @@ impl eframe::App for App {
             });
         });
 
+        if self.shows_strip() {
+            let status = self.ripple_status();
+            let frame = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(12, 4));
+            egui::Panel::bottom("spectrum").exact_size(58.0).resizable(false).frame(frame).show(ui, |ui| {
+                let rect = ui.max_rect();
+                self.visual.paint(ui.painter(), rect, self.settings.style(), None);
+                ui.painter().text(
+                    rect.left_bottom(),
+                    egui::Align2::LEFT_BOTTOM,
+                    status,
+                    egui::FontId::proportional(11.0),
+                    ui.visuals().weak_text_color(),
+                );
+            });
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             // Where last frame's progress ring was, if this screen has one.
             let anchor = ui.ctx().data_mut(|d| {
@@ -777,8 +755,8 @@ impl eframe::App for App {
             });
             let anchor = anchor.filter(|_| self.tab == Tab::Pomodoro);
             // The Ripples screen shows them in its own preview instead.
-            if self.tab != Tab::Ripples {
-                self.visual.paint(ui.painter(), ui.max_rect(), self.ripple_style(), anchor);
+            if self.tab != Tab::Ripples && self.settings.vis_look != Look::Spectrum {
+                self.visual.paint(ui.painter(), ui.max_rect(), self.settings.style(), anchor);
             }
             if !self.db.persistent {
                 ui.label(
@@ -829,7 +807,7 @@ impl eframe::App for App {
                         let status = self.visual.status();
                         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                             ui::centered_block(ui, 560.0, |ui| {
-                                ripples_ui(ui, &mut s, &self.visual, status, &mut self.picker)
+                                ripples::ui(ui, &mut s, &self.visual, status, &mut self.picker)
                             });
                         });
                     }
@@ -1144,150 +1122,6 @@ fn settings_ui(
         }
     });
     });
-}
-
-fn ripples_ui(
-    ui: &mut egui::Ui,
-    s: &mut Settings,
-    visual: &Visualizer,
-    status: Status,
-    picker: &mut AppPicker,
-) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Sound ripples").size(22.0).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui::switch(ui, &mut s.visualizer);
-        });
-    });
-
-    // Live preview.
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
-    ui.painter().rect_filled(rect, 14.0, ui.visuals().extreme_bg_color);
-    let style = Style {
-        color: s.vis_color,
-        look: s.vis_look,
-        dark: s.dark_mode,
-        strength: s.vis_strength as f32 / 100.0,
-    };
-    visual.paint(ui.painter(), rect, style, None);
-    let message = match &status {
-        Status::Off => Some("Switch the ripples on to see them here".to_string()),
-        Status::NoApps => Some("Tick an app below".to_string()),
-        Status::Quiet => Some("Play some music".to_string()),
-        Status::Unavailable(e) => Some(e.clone()),
-        Status::Hearing(_) => None,
-    };
-    if let Some(m) = message {
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            m,
-            egui::FontId::proportional(14.0),
-            ui.visuals().weak_text_color(),
-        );
-    } else if let Status::Hearing(Some(exe)) = &status {
-        ui.painter().text(
-            rect.left_top() + vec2(12.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            format!("Following {}", apps::friendly_name(exe)),
-            egui::FontId::proportional(13.0),
-            ui.visuals().text_color(),
-        );
-    }
-    ui.add_space(4.0);
-
-    ui::card(ui, "Listen to", |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut s.vis_only_apps, false, "All sound");
-            ui.selectable_value(&mut s.vis_only_apps, true, "Only my apps");
-        });
-        if !s.vis_only_apps {
-            ui::dim(ui, "Reacts to everything this PC plays.");
-            return;
-        }
-        ui::dim(ui, "Tick the apps to react to. If two are playing, the one that started last wins.");
-        let list = apps::picker_list(&picker.found, &s.vis_apps);
-        if list.is_empty() {
-            ui::dim(ui, "No apps found yet. Open your music app and play something.");
-        }
-        for app in &list {
-            ui.horizontal(|ui| {
-                let mut ticked = s.vis_apps.contains(&app.exe);
-                if ui.checkbox(&mut ticked, &app.name).on_hover_text(&app.exe).changed() {
-                    if ticked {
-                        s.vis_apps.push(app.exe.clone());
-                    } else {
-                        s.vis_apps.retain(|e| e != &app.exe);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if app.playing {
-                        ui.label(egui::RichText::new("playing").small().color(ui::BREAK));
-                    } else {
-                        let state = if app.running { "open" } else { "not open" };
-                        ui.label(egui::RichText::new(state).small().weak());
-                    }
-                });
-            });
-        }
-        ui.horizontal(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut picker.typed)
-                    .hint_text("Not listed? Type its .exe name")
-                    .desired_width(240.0),
-            );
-            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.button("Add").clicked() || entered {
-                if let Some(exe) = apps::normalise_exe(&picker.typed) {
-                    if !s.vis_apps.contains(&exe) {
-                        s.vis_apps.push(exe);
-                    }
-                    picker.typed.clear();
-                }
-            }
-        });
-        ui::dim(ui, "A browser counts as one app, so all its tabs are heard. For YouTube Music on its own, use its desktop app or ytm-rs.");
-        if let Some(problem) = visual.problem() {
-            ui.label(egui::RichText::new(problem).color(ui::WARNING));
-        }
-    });
-
-    ui::card(ui, "Look", |ui| {
-        egui::Grid::new("ripple_look").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
-            ui.label("Style");
-            ui.horizontal(|ui| {
-                for look in Look::ALL {
-                    ui.selectable_value(&mut s.vis_look, look, look.name());
-                }
-            });
-            ui.end_row();
-
-            ui.label("Colour");
-            ui.horizontal(|ui| {
-                for (i, (name, low, high)) in visualizer::COLORS.iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    let rgb = |c: &[u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-                    let p = ui.painter();
-                    p.circle_filled(r.center(), 10.0, rgb(low));
-                    p.circle_filled(r.center() + vec2(3.0, -3.0), 5.0, rgb(high));
-                    if s.vis_color == i {
-                        p.circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()));
-                    }
-                    if resp.on_hover_text(*name).clicked() {
-                        s.vis_color = i;
-                    }
-                }
-            });
-            ui.end_row();
-
-            ui.label("Strength");
-            ui.add(egui::Slider::new(&mut s.vis_strength, 10..=100).suffix("%"));
-            ui.end_row();
-        });
-    });
-
-    ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers and discarded.");
 }
 
 /// Opens a folder in the system file manager.

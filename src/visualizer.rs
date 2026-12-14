@@ -15,59 +15,11 @@
 //! stops the animation settles and the window stops redrawing.
 
 use crate::audio::{Capture, Features, SPECTRUM, Source};
+use crate::style::{Ascii, Look, Style};
 use eframe::egui::epaint::{Mesh, PathStroke};
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Vec2};
+use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Shape, Vec2};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
-
-/// Four neon colour pairs: low notes take the first, high notes the second.
-pub const COLORS: [(&str, [u8; 3], [u8; 3]); 4] = [
-    ("Plasma", [255, 46, 196], [110, 100, 255]),
-    ("Acid", [198, 255, 0], [0, 224, 140]),
-    ("Glacier", [0, 255, 200], [70, 140, 255]),
-    ("Ultraviolet", [168, 85, 255], [255, 90, 170]),
-];
-
-/// How the wave is drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Look {
-    #[default]
-    Glow,
-    Lines,
-    Ascii,
-}
-
-impl Look {
-    pub const ALL: [Look; 3] = [Look::Glow, Look::Lines, Look::Ascii];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Look::Glow => "Glow",
-            Look::Lines => "Lines",
-            Look::Ascii => "ASCII",
-        }
-    }
-    pub fn key(self) -> &'static str {
-        match self {
-            Look::Glow => "glow",
-            Look::Lines => "lines",
-            Look::Ascii => "ascii",
-        }
-    }
-    pub fn from_key(key: &str) -> Option<Look> {
-        Look::ALL.into_iter().find(|l| l.key() == key)
-    }
-}
-
-/// Appearance choices for one frame.
-#[derive(Clone, Copy)]
-pub struct Style {
-    pub color: usize,
-    pub look: Look,
-    pub dark: bool,
-    /// 0.0 (faint) to 1.0 (bold).
-    pub strength: f32,
-}
 
 const MAX_RINGS: usize = 10;
 /// How long a ring lives, in seconds.
@@ -88,10 +40,12 @@ const TREBLE_T: (f32, f32) = (0.03, 0.20);
 const LEVEL_T: (f32, f32) = (0.05, 0.50);
 const SPECTRUM_T: (f32, f32) = (0.025, 0.22);
 
-const CELL: Vec2 = Vec2::new(11.0, 19.0);
-const GLYPHS: [&str; 6] = [".", ":", "+", "o", "O", "@"];
 /// Opacity of each ASCII brightness step. Kept low so text on top stays readable.
 const ALPHA: [u8; 6] = [24, 45, 70, 95, 115, 135];
+/// Redraw interval for the ambient style, which moves slowly.
+const FRAME_AMBIENT: Duration = Duration::from_millis(50);
+/// Attack and release of the ambient style's loudness: gentle both ways.
+const CALM_T: (f32, f32) = (0.8, 1.6);
 
 /// Moves `current` towards `target` over time. Rises with the attack constant
 /// and falls with the release constant. Gives the same result however the time
@@ -141,6 +95,8 @@ pub struct Visualizer {
     mids: f32,
     treble: f32,
     level: f32,
+    /// A very slowly changing loudness, for the ambient style.
+    calm: f32,
     spectrum: [f32; SPECTRUM],
     /// A short push on the main wave when a beat hits; fades quickly.
     impulse: f32,
@@ -265,6 +221,7 @@ impl Visualizer {
         self.mids = follow(self.mids, f.mids.clamp(0.0, 1.0), dt, MIDS_T);
         self.treble = follow(self.treble, f.treble.clamp(0.0, 1.0), dt, TREBLE_T);
         self.level = follow(self.level, f.level.clamp(0.0, 1.0), dt, LEVEL_T);
+        self.calm = follow(self.calm, f.level.clamp(0.0, 1.0), dt, CALM_T);
         for (now, target) in self.spectrum.iter_mut().zip(f.spectrum) {
             *now = follow(*now, target.clamp(0.0, 1.0), dt, SPECTRUM_T);
         }
@@ -317,11 +274,16 @@ impl Visualizer {
 
     /// True while something is moving, so the window keeps redrawing.
     pub fn animating(&self) -> bool {
-        self.level > IDLE_LEVEL || self.impulse > 0.02 || !self.rings.is_empty()
+        (self.look == Look::Ambient && self.calm > IDLE_LEVEL)
+            || self.level > IDLE_LEVEL || self.impulse > 0.02 || !self.rings.is_empty()
     }
 
     pub fn next_wake(&self) -> Option<Duration> {
-        let frame = if self.look == Look::Ascii { FRAME_ASCII } else { FRAME_SMOOTH };
+        let frame = match self.look {
+            Look::Ascii => FRAME_ASCII,
+            Look::Ambient => FRAME_AMBIENT,
+            _ => FRAME_SMOOTH,
+        };
         self.animating().then_some(frame)
     }
 
@@ -374,16 +336,14 @@ impl Visualizer {
     /// Draws the wave behind everything else in `rect`, centred in it unless
     /// `anchor` gives a circle (centre and radius) to wrap.
     pub fn paint(&self, painter: &Painter, rect: Rect, style: Style, anchor: Option<(Pos2, f32)>) {
-        if !self.animating() {
+        // The compact spectrum keeps its baseline when the music stops.
+        if !self.animating() && style.look != Look::Spectrum {
             return;
         }
         let painter = painter.with_clip_rect(rect);
-        let (_, low, high) = COLORS[style.color.min(COLORS.len() - 1)];
-        // Neon on white needs to be darker to show up.
-        let shade = if style.dark { 1.0 } else { 0.7 };
         let palette = Palette {
-            low: low.map(|c| c as f32 * shade),
-            high: high.map(|c| c as f32 * shade),
+            low: style.shade(style.low).map(f32::from),
+            high: style.shade(style.high).map(f32::from),
             gain: 0.35 + 1.1 * style.strength.clamp(0.0, 1.0),
         };
         let center = anchor.map_or(rect.center(), |a| a.0);
@@ -392,7 +352,11 @@ impl Visualizer {
         match style.look {
             Look::Glow => self.paint_glow(&painter, center, short, &palette, &waves),
             Look::Lines => self.paint_lines(&painter, center, short, &palette, &waves),
-            Look::Ascii => self.paint_ascii(&painter, rect, center, &palette, &waves),
+            Look::Ascii if style.ascii.columns => self.paint_ascii_columns(&painter, rect, &palette, style.ascii),
+            Look::Ascii => self.paint_ascii(&painter, rect, center, &palette, &waves, style.ascii),
+            Look::Circle => self.paint_circle(&painter, center, short, anchor.map(|a| a.1), &palette),
+            Look::Spectrum => self.paint_spectrum(&painter, rect, &palette),
+            Look::Ambient => self.paint_ambient(&painter, center, short, &palette),
         }
     }
 
@@ -485,15 +449,18 @@ impl Visualizer {
         }
     }
 
-    fn paint_ascii(&self, painter: &Painter, rect: Rect, center: Pos2, palette: &Palette, waves: &[Wave]) {
+    fn paint_ascii(&self, painter: &Painter, rect: Rect, center: Pos2, palette: &Palette, waves: &[Wave], ascii: Ascii) {
         let short = rect.width().min(rect.height());
-        let font = FontId::monospace(14.0);
-        let cols = (rect.width() / CELL.x) as usize;
-        let rows = (rect.height() / CELL.y) as usize;
+        let glyphs = Glyphs::new(painter, ascii);
+        let cell = ascii.cell();
+        let cols = (rect.width() / cell.x) as usize;
+        let rows = (rect.height() / cell.y) as usize;
+        // Centre the grid so the margins match on both sides.
+        let origin = rect.min + 0.5 * (rect.size() - Vec2::new(cols as f32 * cell.x, rows as f32 * cell.y));
         let reaches: Vec<f32> = waves.iter().map(|w| w.thickness + w.reach(short)).collect();
         for row in 0..rows {
             for col in 0..cols {
-                let pos = rect.min + Vec2::new((col as f32 + 0.5) * CELL.x, (row as f32 + 0.5) * CELL.y);
+                let pos = origin + Vec2::new((col as f32 + 0.5) * cell.x, (row as f32 + 0.5) * cell.y);
                 let d = pos - center;
                 let dist = d.length();
                 let mut best = 0.0_f32;
@@ -509,20 +476,129 @@ impl Visualizer {
                         best = best.max((1.0_f32 - off).powf(1.4) * w.weight);
                     }
                 }
-                let step = (best * GLYPHS.len() as f32).ceil() as usize;
-                if step == 0 {
-                    continue;
-                }
-                let i = step.min(GLYPHS.len()) - 1;
-                painter.text(
-                    pos,
-                    Align2::CENTER_CENTER,
-                    GLYPHS[i],
-                    font.clone(),
-                    palette.at(height_of(theta.unwrap_or(0.0)), ALPHA[i] as f32),
-                );
+                glyphs.put(painter, pos, best, palette, height_of(theta.unwrap_or(0.0)));
             }
         }
+    }
+
+    /// ASCII as a spectrum: a column of characters per slice of pitch, low on
+    /// the left, rising from the bottom.
+    fn paint_ascii_columns(&self, painter: &Painter, rect: Rect, palette: &Palette, ascii: Ascii) {
+        let glyphs = Glyphs::new(painter, ascii);
+        let cell = ascii.cell();
+        let cols = (rect.width() / cell.x) as usize;
+        let rows = (rect.height() * 0.45 / cell.y) as usize;
+        let spectrum = soften(&self.spectrum);
+        let left = rect.left() + 0.5 * (rect.width() - cols as f32 * cell.x);
+        for col in 0..cols {
+            let across = (col as f32 + 0.5) / cols.max(1) as f32;
+            let filled = sample(&spectrum, across) * rows as f32;
+            for row in 0..(filled.ceil() as usize).min(rows) {
+                // Brightest at the foot of each column.
+                let strength = 1.0 - 0.75 * row as f32 / rows.max(1) as f32;
+                let pos = Pos2::new(left + (col as f32 + 0.5) * cell.x, rect.bottom() - (row as f32 + 0.5) * cell.y);
+                glyphs.put(painter, pos, strength, palette, across);
+            }
+        }
+    }
+
+    /// Bars standing out from a circle, low notes at the bottom.
+    fn paint_circle(&self, painter: &Painter, center: Pos2, short: f32, around: Option<f32>, palette: &Palette) {
+        const BARS: usize = 72;
+        let base = match around {
+            Some(r) => r + 10.0,
+            None => (0.16 + 0.04 * self.bass + 0.02 * self.impulse) * short,
+        };
+        let longest = if around.is_some() { 0.10 * short } else { 0.17 * short };
+        let width = (TAU * base / BARS as f32 * 0.55).clamp(1.5, 7.0);
+        let spectrum = soften(&self.spectrum);
+        let fade = (self.level / (IDLE_LEVEL * 4.0)).min(1.0);
+        for i in 0..BARS {
+            let theta = (i as f32 + 0.5) / BARS as f32 * TAU;
+            let dir = Vec2::new(theta.cos(), theta.sin());
+            let height = height_of(theta);
+            let length = 2.0 + longest * sample(&spectrum, height);
+            painter.line_segment(
+                [center + dir * base, center + dir * (base + length)],
+                (width, palette.at(height, 190.0 * fade)),
+            );
+        }
+    }
+
+    /// A small row of bars, low notes on the left, standing on a faint line.
+    fn paint_spectrum(&self, painter: &Painter, rect: Rect, palette: &Palette) {
+        let width = rect.width().min(420.0);
+        let area = Rect::from_center_size(rect.center(), Vec2::new(width, (rect.height() - 8.0).max(8.0)));
+        let step = width / SPECTRUM as f32;
+        let spectrum = soften(&self.spectrum);
+        for (i, energy) in spectrum.iter().enumerate() {
+            let across = i as f32 / (SPECTRUM - 1) as f32;
+            let x = area.left() + i as f32 * step;
+            let h = 2.0 + (area.height() - 2.0) * energy;
+            let bar = Rect::from_min_max(Pos2::new(x + step * 0.18, area.bottom() - h), Pos2::new(x + step * 0.82, area.bottom()));
+            painter.rect_filled(bar, 2.0, palette.at(across, 200.0));
+        }
+    }
+
+    /// Two or three large, soft pools of colour that drift slowly. No beats, no
+    /// sharp edges.
+    fn paint_ambient(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette) {
+        const POINTS: u32 = 48;
+        let calm = self.calm.clamp(0.0, 1.0);
+        let fade = (calm / (IDLE_LEVEL * 8.0)).min(1.0);
+        let turn = self.time * 0.12;
+        for (n, height) in [0.0_f32, 1.0, 0.5].into_iter().enumerate() {
+            let angle = turn + n as f32 * TAU / 3.0;
+            let middle = center + Vec2::new(angle.cos(), angle.sin()) * (0.10 * short);
+            let radius = short * (0.22 + 0.10 * calm + 0.02 * (turn * 2.0 + n as f32).sin());
+            let mut mesh = Mesh::default();
+            mesh.colored_vertex(middle, palette.at(height, 34.0 * fade));
+            for i in 0..POINTS {
+                let t = i as f32 / POINTS as f32 * TAU;
+                mesh.colored_vertex(middle + Vec2::new(t.cos(), t.sin()) * radius, palette.at(height, 0.0));
+            }
+            for i in 0..POINTS {
+                mesh.add_triangle(0, 1 + i, 1 + (i + 1) % POINTS);
+            }
+            painter.add(Shape::mesh(mesh));
+        }
+    }
+}
+
+/// The value of the spectrum at `at`, from 0 (lowest) to 1 (highest).
+fn sample(spectrum: &[f32; SPECTRUM], at: f32) -> f32 {
+    let x = at.clamp(0.0, 1.0) * (SPECTRUM - 1) as f32;
+    let i = (x as usize).min(SPECTRUM - 2);
+    spectrum[i] + (spectrum[i + 1] - spectrum[i]) * (x - i as f32)
+}
+
+/// The characters of one set, laid out once per frame and then reused for
+/// every cell.
+struct Glyphs(Vec<std::sync::Arc<egui::Galley>>);
+
+impl Glyphs {
+    fn new(painter: &Painter, ascii: Ascii) -> Self {
+        let font = FontId::monospace(ascii.size as f32);
+        Glyphs(
+            ascii
+                .set
+                .glyphs()
+                .iter()
+                .map(|g| painter.layout_no_wrap(g.to_string(), font.clone(), Color32::PLACEHOLDER))
+                .collect(),
+        )
+    }
+
+    /// Draws the character for `strength` (0 to 1) centred on `pos`.
+    fn put(&self, painter: &Painter, pos: Pos2, strength: f32, palette: &Palette, height: f32) {
+        let step = (strength * self.0.len() as f32).ceil() as usize;
+        if step == 0 {
+            return;
+        }
+        let i = step.min(self.0.len()) - 1;
+        let color = palette.at(height, ALPHA[i.min(ALPHA.len() - 1)] as f32);
+        let galley = self.0[i].clone();
+        painter.galley(pos - 0.5 * galley.size(), galley, color);
     }
 }
 
@@ -545,6 +621,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::AsciiSet;
 
     fn loud(bass: f32) -> Features {
         Features { bass, mids: 0.5, treble: 0.3, level: 0.8, spectrum: [bass; SPECTRUM] }
@@ -554,17 +631,6 @@ mod tests {
     fn run(v: &mut Visualizer, secs: f32, fps: f32, f: Features) {
         for _ in 0..(secs * fps) as usize {
             v.update(1.0 / fps, f, None);
-        }
-    }
-
-    #[test]
-    fn four_distinct_colours() {
-        assert_eq!(COLORS.len(), 4);
-        for (i, a) in COLORS.iter().enumerate() {
-            for b in COLORS.iter().skip(i + 1) {
-                assert_ne!(a.1, b.1);
-                assert_ne!(a.0, b.0);
-            }
         }
     }
 
@@ -696,13 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn looks_survive_saving() {
-        for look in Look::ALL {
-            assert_eq!(Look::from_key(look.key()), Some(look));
-        }
-    }
-
-    #[test]
     fn bad_input_cannot_break_the_animation() {
         let mut v = Visualizer::default();
         let nasty = Features { bass: 5.0, mids: -3.0, treble: 1e9, level: 2.0, spectrum: [9.0; SPECTRUM] };
@@ -724,9 +783,14 @@ mod tests {
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
             for look in Look::ALL {
-                let style = Style { color: 3, look, dark: look != Look::Lines, strength: 1.0 };
-                v.paint(ui.painter(), rect, style, None);
-                v.paint(ui.painter(), rect, style, Some((rect.center(), 100.0)));
+                for set in AsciiSet::ALL {
+                    for columns in [false, true] {
+                        let ascii = Ascii { set, size: 14, columns };
+                        let style = Style { look, dark: look != Look::Lines, strength: 1.0, ascii, ..Style::default() };
+                        v.paint(ui.painter(), rect, style, None);
+                        v.paint(ui.painter(), rect, style, Some((rect.center(), 100.0)));
+                    }
+                }
             }
         });
         output.textures_delta.clear();

@@ -1,7 +1,7 @@
 use crate::audio::Source;
 use crate::db::Db;
 use crate::sound::SoundKind;
-use crate::visualizer::Look;
+use crate::style::{ASCII_SIZES, Ascii, AsciiSet, COLORS, Look, Style};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -23,11 +23,12 @@ pub struct Settings {
     pub dark_mode: bool,
     /// Sound-reactive ripple background (listens to the PC's audio while on).
     pub visualizer: bool,
-    /// Index into `visualizer::COLORS`.
+    /// Index into `style::COLORS`.
     pub vis_color: usize,
     pub vis_look: Look,
     /// How bold the ripples are, 0 to 100.
     pub vis_strength: u32,
+    pub vis_ascii: Ascii,
     /// React only to the apps in `vis_apps` instead of all sound.
     pub vis_only_apps: bool,
     /// Program names in lower case, such as `spotify.exe`.
@@ -67,6 +68,7 @@ impl Default for Settings {
             vis_color: 2,
             vis_look: Look::Glow,
             vis_strength: 60,
+            vis_ascii: Ascii::default(),
             vis_only_apps: false,
             vis_apps: Vec::new(),
             world_clocks: vec![
@@ -91,6 +93,19 @@ impl Settings {
             Source::Apps(self.vis_apps.clone())
         } else {
             Source::Everything
+        }
+    }
+
+    /// How the visualizer should draw.
+    pub fn style(&self) -> Style {
+        let (_, low, high) = COLORS[self.vis_color.min(COLORS.len() - 1)];
+        Style {
+            low,
+            high,
+            look: self.vis_look,
+            dark: self.dark_mode,
+            strength: self.vis_strength as f32 / 100.0,
+            ascii: self.vis_ascii,
         }
     }
 
@@ -146,6 +161,14 @@ impl Settings {
                 .and_then(|v| v.parse::<u32>().ok())
                 .map(|v| v.min(100))
                 .unwrap_or(d.vis_strength),
+            vis_ascii: Ascii {
+                set: db
+                    .get_setting("vis_ascii_set")
+                    .and_then(|v| AsciiSet::from_name(&v))
+                    .unwrap_or_default(),
+                size: num("vis_ascii_size", d.vis_ascii.size).clamp(*ASCII_SIZES.start(), *ASCII_SIZES.end()),
+                columns: flag("vis_ascii_columns", false),
+            },
             vis_only_apps: flag("vis_only_apps", d.vis_only_apps),
             vis_apps: db
                 .get_setting("vis_apps")
@@ -154,7 +177,7 @@ impl Settings {
             vis_color: db
                 .get_setting("vis_color")
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|v| *v < crate::visualizer::COLORS.len())
+                .filter(|v| *v < COLORS.len())
                 .unwrap_or(d.vis_color),
             world_clocks,
             keep_running: flag("keep_running", d.keep_running),
@@ -185,6 +208,9 @@ impl Settings {
         db.set_setting("vis_color", &self.vis_color.to_string());
         db.set_setting("vis_look", self.vis_look.key());
         db.set_setting("vis_strength", &self.vis_strength.to_string());
+        db.set_setting("vis_ascii_set", self.vis_ascii.set.name());
+        db.set_setting("vis_ascii_size", &self.vis_ascii.size.to_string());
+        db.set_setting("vis_ascii_columns", b(self.vis_ascii.columns));
         db.set_setting("vis_only_apps", b(self.vis_only_apps));
         db.set_setting("vis_apps", &self.vis_apps.join("|"));
         db.set_setting("world_clocks", &self.world_clocks.join(","));
@@ -224,6 +250,7 @@ mod tests {
         s.vis_apps = vec!["spotify.exe".into(), "youtube music.exe".into()];
         s.vis_look = Look::Ascii;
         s.vis_strength = 85;
+        s.vis_ascii = Ascii { set: AsciiSet::Blocks, size: 18, columns: true };
         s.save(&db);
         assert_eq!(Settings::load(&db), s);
         assert_eq!(s.source(), Source::Apps(s.vis_apps.clone()));
