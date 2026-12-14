@@ -13,8 +13,15 @@ A personal desktop app for Windows and Linux, written in Rust. It has a clock, t
 - The window title shows the live countdown (for example `24:31 · Focus - Compiler Design - Tempo`), and a green dot in the sidebar marks anything that is running.
 - Closing the app mid-session keeps the session; next time you open Tempo you choose what to do with it.
 - Keyboard shortcuts: `Ctrl+1` to `Ctrl+6` switch screens, `Space` starts or pauses the Pomodoro or stopwatch, `L` takes a lap, `V` turns the sound ripples on or off.
-- **Sound ripples** (Windows): an optional background that follows the music playing on your PC. The wave's outline follows the sound's spectrum (low notes at the bottom, high notes at the top), bass sets its size, loudness sets how bright it is, and strong beats send rings spreading outwards, like a drop in water. On the Pomodoro screen it wraps around the timer ring. Draw it as a soft glow, lines or ASCII characters, in one of four colour pairs (Plasma, Acid, Glacier, Ultraviolet), and set how bold it is. Switch it on or off from the sidebar (or press `V`).
-- **Choose what the ripples follow**: all sound, or only the apps you tick on the Ripples screen (Spotify, ytm-rs, a browser and so on). If two ticked apps are playing, the one that started most recently wins. Following single apps needs Windows 10 version 2004 or newer. A browser counts as one app, so all of its tabs are heard. It listens only while switched on and records nothing.
+- **Sound ripples** (Windows): an optional background that follows the music playing on your PC. The shape follows the sound's spectrum (low notes at the bottom, high notes at the top), bass sets its size and loudness how bright it is. Switch it on or off from the sidebar (or press `V`).
+  - **Styles:** Glow and Lines (a wave with rings on the beat, wrapped around the Pomodoro ring), Circle (bars around a circle), Compact (a small strip of bars under the clock and timers), Ambient (slow, faint colour) and ASCII (ring or columns, four character sets, adjustable text size).
+  - **Colours:** four built-in pairs, or make your own. A colour too close to the background is drawn lighter or darker so it stays visible.
+  - **Profiles:** Everyday, Focus, Party and Terminal are built in, and you can save your own. A profile keeps the style, colours, strength and ASCII options, not the audio source.
+- **Choose what the ripples follow**: all sound from the Windows default output or one you pick, or only the apps you tick on the Ripples screen (Spotify, ytm-rs, a browser and so on). If two ticked apps are playing, the one that started most recently wins. Tempo shows what it is following, says when a chosen app isn't open or a device is missing, and reconnects when devices change. It listens only while switched on and records nothing.
+  - Following single apps needs Windows 10 version 2004 or newer.
+  - A browser counts as one app, so all of its tabs are heard.
+  - A paused app and a muted app can't be told apart: both are silent.
+- **Performance**: choose Smooth (up to 60 frames a second), Balanced (30) or Saver (about 15, less detail). While the window is minimised, or the Compact strip isn't on the current screen, Tempo stops analysing sound and animating.
 - **Runs in the background** (Windows): closing the window hides Tempo in the system tray instead of quitting, so timers keep running. Click the tray icon to bring it back; right-click for Show, Pause/Resume, Mini timer and Quit. The tooltip shows what is running. Turn this off in Settings, Desktop. Where there is no tray (Linux), closing the window asks before quitting something that is running.
 - **Global shortcuts**: start, pause, resume and reset from any app, even while Tempo is hidden. Change them in Settings, Desktop.
 - **Desktop notifications** when a timer or Pomodoro phase ends and Tempo isn't in front of you.
@@ -118,6 +125,14 @@ cargo build --release --no-default-features --features wgpu
 
 ```
 cargo test
+```
+
+## Measuring performance
+
+With Tempo running and music playing, this reports its CPU and memory use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\measure.ps1 -Seconds 120
 ```
 
 ## Releasing a version
