@@ -541,7 +541,11 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Clock => self.clock.ui(ui, &mut s),
                     Tab::Timer => self.timers.ui(ui, &mut env),
-                    Tab::Pomodoro => self.pomodoro.ui(ui, &mut env, &mut s),
+                    Tab::Pomodoro => {
+                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            self.pomodoro.ui(ui, &mut env, &mut s)
+                        });
+                    }
                     Tab::Stopwatch => self.stopwatch.ui(ui, &mut env),
                     Tab::Stats => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.stats.ui(ui, &mut env, &mut s));

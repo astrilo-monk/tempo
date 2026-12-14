@@ -1,6 +1,7 @@
 use crate::app::Env;
 use crate::db::{Db, NewSession};
 use crate::review::target_line;
+use crate::routine::{Action, Editor, Routine, Step};
 use crate::session::Outcome;
 use crate::settings::Settings;
 use crate::ui;
@@ -72,6 +73,21 @@ enum End {
     Skipped,
 }
 
+/// A routine in progress. It is a copy, so editing the saved one changes
+/// nothing until the next run.
+#[derive(Clone)]
+struct Run {
+    name: String,
+    steps: Vec<Step>,
+    at: usize,
+}
+
+/// The Routines window and the saved routines it shows.
+struct Manager {
+    editor: Editor,
+    saved: Vec<Routine>,
+}
+
 /// The "I was interrupted" box.
 struct Interrupt {
     reason: String,
@@ -101,6 +117,8 @@ pub struct Pomodoro {
     note_for: Option<i64>,
     /// Focus time already recorded today, read once until something changes.
     today: Option<(NaiveDate, i64)>,
+    run: Option<Run>,
+    manager: Option<Manager>,
 }
 
 impl Pomodoro {
@@ -119,6 +137,8 @@ impl Pomodoro {
             interrupting: None,
             note_for: None,
             today: None,
+            run: None,
+            manager: None,
         }
     }
 
@@ -156,6 +176,30 @@ impl Pomodoro {
         recorded + live
     }
 
+    /// The routine step being run, if a routine is on.
+    fn step(&self) -> Option<Step> {
+        self.run.as_ref().and_then(|r| r.steps.get(r.at).copied())
+    }
+
+    fn length(&self, phase: Phase, s: &Settings) -> Duration {
+        match self.step() {
+            Some(step) => Duration::from_secs(step.minutes as u64 * 60),
+            None => phase_len(phase, s),
+        }
+    }
+
+    fn start_routine(&mut self, r: &Routine, s: &Settings) {
+        let steps = r.expanded();
+        let Some(first) = steps.first().copied() else { return };
+        self.run = Some(Run { name: r.name.clone(), steps, at: 0 });
+        self.enter(phase_of(first), s, false);
+    }
+
+    fn end_routine(&mut self, s: &Settings) {
+        self.run = None;
+        self.enter(Phase::Focus, s, false);
+    }
+
     fn remaining(&self) -> Duration {
         match self.deadline {
             Some(d) => d.saturating_duration_since(Instant::now()),
@@ -188,7 +232,7 @@ impl Pomodoro {
 
     fn enter(&mut self, phase: Phase, s: &Settings, run: bool) {
         self.phase = phase;
-        self.total = phase_len(phase, s);
+        self.total = self.length(phase, s);
         self.paused_left = self.total;
         self.deadline = None;
         if run {
@@ -278,12 +322,26 @@ impl Pomodoro {
         self.today = None;
         self.interrupting = None;
         let counted = done && counts_as_session(was, how == End::RanOut, self.elapsed());
-        let (next, cycle) = next_phase(was, self.cycle, s.sessions_before_long, counted);
-        self.cycle = cycle;
-        self.enter(next, s, done && s.auto_advance);
+        let auto = done && s.auto_advance;
+        if let Some(run) = self.run.as_mut() {
+            run.at += 1;
+            let name = run.name.clone();
+            match self.step() {
+                Some(step) => self.enter(phase_of(step), s, auto),
+                None => {
+                    self.end_routine(s);
+                    env.notices.push(format!("Routine \"{name}\" finished."));
+                    return;
+                }
+            }
+        } else {
+            let (next, cycle) = next_phase(was, self.cycle, s.sessions_before_long, counted);
+            self.cycle = cycle;
+            self.enter(next, s, auto);
+        }
         if how == End::RanOut {
             env.notices.push(match was {
-                Phase::Focus => format!("Focus session done. Up next: {}.", next.name().to_lowercase()),
+                Phase::Focus => format!("Focus session done. Up next: {}.", self.phase.name().to_lowercase()),
                 _ => "Break over. Ready to focus.".to_string(),
             });
         }
@@ -294,7 +352,7 @@ impl Pomodoro {
             if Instant::now() >= d {
                 self.finish(env, End::RanOut);
             }
-        } else if self.untouched() && self.total != phase_len(self.phase, env.settings) {
+        } else if self.untouched() && self.total != self.length(self.phase, env.settings) {
             // Picked up a changed duration from Settings.
             self.enter(self.phase, env.settings, false);
         }
@@ -355,7 +413,10 @@ impl Pomodoro {
         ui.add_space(6.0);
 
         // 3. Session dots and caption
-        let total = s.sessions_before_long;
+        let total = match &self.run {
+            Some(_) => 0,
+            None => s.sessions_before_long,
+        };
         let states: Vec<ui::Dot> = (0..total)
             .map(|i| {
                 if i < self.cycle {
@@ -369,7 +430,9 @@ impl Pomodoro {
             .collect();
         ui::dots(ui, &states, color);
         ui.vertical_centered(|ui| {
-            let caption = if self.phase == Phase::Focus {
+            let caption = if let Some(run) = &self.run {
+                format!("{}: step {} of {}", run.name, run.at + 1, run.steps.len())
+            } else if self.phase == Phase::Focus {
                 format!("Session {} of {}", (self.cycle + 1).min(total), total)
             } else {
                 format!("{} of {} focus sessions done", self.cycle.min(total), total)
@@ -447,6 +510,7 @@ impl Pomodoro {
             });
         }
         self.interrupt_box(ui, env);
+        self.routines_window(ui, env);
         if needs_task && !self.running() {
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -459,6 +523,21 @@ impl Pomodoro {
         // 5. Durations
         ui.add_space(10.0);
         ui.separator();
+        if let Some(run) = &self.run {
+            let next = run.steps.get(run.at + 1).map(|st| {
+                format!("Next: {} min {}", st.minutes, if st.focus { "focus" } else { "break" })
+            });
+            ui.vertical_centered(|ui| {
+                ui::dim(ui, next.as_deref().unwrap_or("This is the last step."));
+                if ui.button("End routine").clicked() {
+                    self.log(env.db, Outcome::Cancelled, "");
+                    self.recent_dirty = true;
+                    self.today = None;
+                    self.end_routine(env.settings);
+                }
+            });
+            return;
+        }
         ui.vertical_centered(|ui| ui::dim(ui, "Durations"));
         let spacing = ui.spacing().item_spacing.x;
         let cells_w = 3.0 * 110.0 + 2.0 * spacing;
@@ -490,13 +569,44 @@ impl Pomodoro {
                 }
             });
         });
-        if self.running() || session_started {
-            ui.vertical_centered(|ui| ui::dim(ui, "Changes apply from the next phase."));
-        }
+        ui.vertical_centered(|ui| {
+            if self.running() || session_started {
+                ui::dim(ui, "Changes apply from the next phase.");
+            }
+            if ui.button("Routines...").clicked() {
+                self.manager = Some(Manager { editor: Editor::default(), saved: env.db.routines() });
+            }
+        });
     }
 }
 
+fn phase_of(step: Step) -> Phase {
+    if step.focus { Phase::Focus } else { Phase::Short }
+}
+
 impl Pomodoro {
+    fn routines_window(&mut self, ui: &mut Ui, env: &mut Env) {
+        let can_start = self.untouched() || (self.phase != Phase::Focus && !self.running());
+        let Some(m) = self.manager.as_mut() else { return };
+        let ctx = ui.ctx().clone();
+        match m.editor.show(&ctx, &m.saved, can_start) {
+            Some(Action::Save(r)) => {
+                env.db.save_routine(&r);
+                m.saved = env.db.routines();
+            }
+            Some(Action::Delete(id)) => {
+                env.db.delete_routine(id);
+                m.saved = env.db.routines();
+            }
+            Some(Action::Start(r)) => {
+                self.manager = None;
+                self.start_routine(&r, env.settings);
+            }
+            Some(Action::Close) => self.manager = None,
+            None => {}
+        }
+    }
+
     fn interrupt_box(&mut self, ui: &mut Ui, env: &mut Env) {
         let Some(draft) = self.interrupting.as_mut() else { return };
         let ctx = ui.ctx().clone();
@@ -585,6 +695,29 @@ mod tests {
         ] {
             assert!(got.contains(&want), "{want:?} missing from {got:?}");
         }
+    }
+
+    #[test]
+    fn a_routine_runs_its_steps_in_order() {
+        let db = Db::open_memory().unwrap();
+        let settings = Settings::default();
+        let mut notices = Vec::new();
+        let mut env = Env { db: &db, settings: &settings, notices: &mut notices };
+        let routine = Routine {
+            id: 1,
+            name: "Deep".into(),
+            steps: vec![Step { focus: true, minutes: 50 }, Step { focus: false, minutes: 10 }],
+            repeat: 2,
+        };
+        let mut p = Pomodoro::new(&settings);
+        p.start_routine(&routine, &settings);
+        for (phase, mins) in [(Phase::Focus, 50), (Phase::Short, 10), (Phase::Focus, 50), (Phase::Short, 10)] {
+            assert_eq!((p.phase, p.total), (phase, Duration::from_secs(mins * 60)));
+            p.finish(&mut env, End::Skipped);
+        }
+        assert!(p.run.is_none());
+        assert_eq!(p.total, phase_len(Phase::Focus, &settings));
+        assert_eq!(env.notices.len(), 1);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::routine::Routine;
 use crate::session::Outcome;
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -88,6 +89,12 @@ impl Db {
                 completed INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
+            CREATE TABLE IF NOT EXISTS routines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                steps TEXT NOT NULL,
+                repeat INTEGER NOT NULL DEFAULT 1
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -246,6 +253,46 @@ impl Db {
             .execute("DELETE FROM sessions WHERE id = ?1", params![id]);
     }
 
+    pub fn routines(&self) -> Vec<Routine> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, name, steps, repeat FROM routines ORDER BY lower(name)")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(Routine {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    steps: Routine::decode_steps(&r.get::<_, String>(2)?),
+                    repeat: r.get::<_, i64>(3)?.clamp(1, 20) as u32,
+                })
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    /// Adds a new routine (id zero) or updates a saved one.
+    pub fn save_routine(&self, r: &Routine) {
+        let steps = Routine::encode_steps(&r.steps);
+        let _ = if r.id == 0 {
+            self.conn.execute(
+                "INSERT INTO routines (name, steps, repeat) VALUES (?1, ?2, ?3)",
+                params![r.name.trim(), steps, r.repeat],
+            )
+        } else {
+            self.conn.execute(
+                "UPDATE routines SET name = ?1, steps = ?2, repeat = ?3 WHERE id = ?4",
+                params![r.name.trim(), steps, r.repeat, r.id],
+            )
+        };
+    }
+
+    pub fn delete_routine(&self, id: i64) {
+        let _ = self.conn.execute("DELETE FROM routines WHERE id = ?1", params![id]);
+    }
+
     pub fn get_setting(&self, key: &str) -> Option<String> {
         self.conn
             .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
@@ -315,6 +362,21 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].outcome, s[0].ended_at), (Outcome::Completed, 2500));
         assert_eq!(s[1].outcome, Outcome::Cancelled);
+    }
+
+    #[test]
+    fn routines_can_be_saved_changed_and_deleted() {
+        use crate::routine::Step;
+        let db = Db::open_memory().unwrap();
+        let steps = vec![Step { focus: true, minutes: 50 }];
+        db.save_routine(&Routine { id: 0, name: "Deep".into(), steps, repeat: 3 });
+        let mut r = db.routines().remove(0);
+        assert_eq!((r.name.as_str(), r.repeat, r.steps.len()), ("Deep", 3, 1));
+        r.name = "Deeper".into();
+        db.save_routine(&r);
+        assert_eq!(db.routines()[0].name, "Deeper");
+        db.delete_routine(r.id);
+        assert!(db.routines().is_empty());
     }
 
     #[test]

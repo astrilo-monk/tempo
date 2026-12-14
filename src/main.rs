@@ -8,6 +8,7 @@ mod clock;
 mod db;
 mod pomodoro;
 mod review;
+mod routine;
 mod session;
 mod settings;
 mod sound;
