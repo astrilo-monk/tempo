@@ -1,6 +1,10 @@
 use crate::apps::{self, AppInfo};
 use crate::clock::ClockView;
 use crate::db::{Db, Session};
+use crate::glance::{Glance, Tool};
+use crate::hotkeys::{self, Action, Combo, Hotkeys};
+use crate::mini::Mini;
+use crate::tray::{Command, Tray};
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
 use crate::sound::SoundKind;
@@ -10,7 +14,7 @@ use crate::stats::StatsView;
 use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
 use crate::visualizer::{self, Look, Status, Style, Visualizer};
-use crate::{alert, sound, ui};
+use crate::{alert, notify, sound, startup, ui};
 use crate::util::{fmt_bytes, fmt_total};
 use chrono::Local;
 use eframe::egui::{self, Color32, Key, Modifiers, Sense, vec2};
@@ -51,7 +55,29 @@ pub struct App {
     sounds: SoundPicker,
     visual: Visualizer,
     picker: AppPicker,
+    tray: Tray,
+    hotkeys: Hotkeys,
+    mini: Mini,
+    desktop: Desktop,
+    /// True once the user really chose to quit, so closing isn't intercepted.
+    quitting: bool,
+    /// Showing "a timer is still running, quit anyway?".
+    confirm_quit: bool,
+    /// The window is hidden in the tray.
+    hidden: bool,
+    told_tray: bool,
     note: Option<NoteDraft>,
+}
+
+/// What the Desktop card in Settings needs besides the settings themselves.
+struct Desktop {
+    startup: startup::State,
+    /// Which shortcut is waiting for a key press.
+    recording: Option<usize>,
+    message: Option<String>,
+    status: [hotkeys::Status; 4],
+    tray: bool,
+    hotkeys_unavailable: Option<String>,
 }
 
 /// The "what did you get done?" box.
@@ -165,13 +191,45 @@ impl SoundPicker {
 }
 
 impl App {
-    pub fn new(db: Db, primary: bool) -> Self {
+    /// `background` is true when launched with `--background` (at sign-in): start
+    /// out of the way in the tray, if there is one.
+    pub fn new(db: Db, ctx: &egui::Context, background: bool, primary: bool) -> Self {
         let settings = Settings::load(&db);
-        let mut pomodoro = Pomodoro::new(&settings);
+        let pomodoro = Pomodoro::new(&settings);
+        let tray = Tray::new(ctx);
+        let hotkeys = Hotkeys::new(ctx);
+        let hidden = background && tray.available();
+        if background && !hidden {
+            // Started invisible but there is no tray to open it from.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        let mut startup_state = startup::state();
+        if startup_state.enabled && startup_state.stale {
+            // Tempo was moved or updated: point the entry at this copy.
+            let _ = startup::set(true, startup_state.hidden);
+            startup_state = startup::state();
+        }
+        ctx.request_repaint();
+        let mut pomodoro = pomodoro;
         if primary {
             pomodoro.open_saved(&db);
         }
         Self {
+            tray,
+            hotkeys,
+            mini: Mini::default(),
+            desktop: Desktop {
+                startup: startup_state,
+                recording: None,
+                message: None,
+                status: [hotkeys::Status::Off, hotkeys::Status::Off, hotkeys::Status::Off, hotkeys::Status::Off],
+                tray: false,
+                hotkeys_unavailable: None,
+            },
+            quitting: false,
+            confirm_quit: false,
+            hidden,
+            told_tray: false,
             db,
             settings,
             tab: Tab::Pomodoro,
@@ -239,6 +297,10 @@ impl App {
         if self.sounds.pending.is_some() {
             wake.push(Duration::from_millis(200));
         }
+        if self.mini.open {
+            // Keeps the mini timer's seconds moving (stopwatch: smoothly).
+            wake.push(if self.stopwatch.running() { Duration::from_millis(100) } else { Duration::from_millis(250) });
+        }
         if let Some(t) = self.save_due {
             wake.push(t.saturating_duration_since(Instant::now()));
         }
@@ -246,6 +308,201 @@ impl App {
             wake.push(Duration::from_secs(60).saturating_sub(at.elapsed()));
         }
         wake.into_iter().min().map(|d| d.max(Duration::from_millis(10)))
+    }
+
+    /// Whatever is most worth showing right now: a running Pomodoro, then a
+    /// running timer, then the stopwatch, then a paused session.
+    fn glance(&self) -> Option<Glance> {
+        let pomo = self.pomodoro.glance();
+        let running = |g: &Option<Glance>| g.as_ref().is_some_and(|g| g.running);
+        if running(&pomo) {
+            return pomo;
+        }
+        let timer = self.timers.glance();
+        if timer.is_some() {
+            return timer;
+        }
+        let watch = self.stopwatch.glance();
+        if running(&watch) {
+            return watch;
+        }
+        pomo.or(watch)
+    }
+
+    fn anything_running(&self) -> bool {
+        self.pomodoro.running() || self.timers.any_running() || self.stopwatch.running()
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        if self.tray.available() {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            // Without a tray there would be no way back, so just minimise.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// Start, pause or resume whatever `glance` says is in charge.
+    fn toggle_run(&mut self, ctx: &egui::Context) {
+        match self.glance().map(|g| g.tool) {
+            Some(Tool::Pomodoro) => self.pomodoro.toggle(),
+            Some(Tool::Timer) => {
+                self.timers.toggle_active();
+            }
+            Some(Tool::Stopwatch) => self.stopwatch.toggle(),
+            None if self.timers.has_paused() => {
+                self.timers.toggle_active();
+            }
+            None => {
+                self.pomodoro.toggle();
+                if !self.pomodoro.running() {
+                    // A focus session needs a task name first.
+                    self.tab = Tab::Pomodoro;
+                    self.banner = Some((
+                        "Write what you're working on, then press the shortcut again.".into(),
+                        Instant::now(),
+                    ));
+                    self.show_window(ctx);
+                }
+            }
+        }
+        self.stats.invalidate();
+    }
+
+    /// Ends the session or timer in charge. The stopwatch just pauses, so its
+    /// time isn't thrown away by a stray key press.
+    fn stop_run(&mut self) {
+        match self.glance().map(|g| g.tool) {
+            Some(Tool::Pomodoro) => {
+                let mut notices = Vec::new();
+                let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
+                self.pomodoro.cancel(&mut env);
+                if !notices.is_empty() {
+                    self.banner = Some((notices.join("  "), Instant::now()));
+                }
+            }
+            Some(Tool::Timer) => {
+                self.timers.stop_active();
+            }
+            Some(Tool::Stopwatch) => self.stopwatch.pause(),
+            None => {}
+        }
+        self.stats.invalidate();
+    }
+
+    fn run_command(&mut self, ctx: &egui::Context, cmd: Command) {
+        match cmd {
+            Command::ShowWindow => self.show_window(ctx),
+            Command::ToggleWindow => {
+                let away = self.hidden || ctx.input(|i| i.viewport().minimized == Some(true));
+                if away {
+                    self.show_window(ctx);
+                } else {
+                    self.hide_window(ctx);
+                }
+            }
+            Command::ToggleRun => self.toggle_run(ctx),
+            Command::StopRun => self.stop_run(),
+            Command::ToggleMini => self.mini.toggle(),
+            Command::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Tray menu clicks and global shortcuts. Runs from `logic`, so it still
+    /// works while the window is hidden.
+    fn drive_native(&mut self, ctx: &egui::Context) {
+        self.hotkeys.sync(
+            self.settings.hotkeys_on && self.desktop.recording.is_none(),
+            &self.settings.hotkeys,
+        );
+        self.desktop.status = self.hotkeys.status.clone();
+        self.desktop.hotkeys_unavailable = self.hotkeys.unavailable.clone();
+        self.desktop.tray = self.tray.available();
+
+        let mut cmds = self.tray.poll();
+        for a in self.hotkeys.poll() {
+            cmds.push(match a {
+                Action::ToggleRun => Command::ToggleRun,
+                Action::StopRun => Command::StopRun,
+                Action::ToggleWindow => Command::ToggleWindow,
+                Action::ToggleMini => Command::ToggleMini,
+            });
+        }
+        for c in cmds {
+            self.run_command(ctx, c);
+        }
+        let glance = self.glance();
+        self.tray.update(glance.as_ref());
+        // The mini timer is drawn by `ui`, which doesn't run for a hidden
+        // window, so ask for one painted frame to get it onto the screen.
+        if self.mini.open && !self.mini.created && self.hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+    }
+
+    /// The close button: hide to the tray, or ask first if a timer would be lost.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.tray.available() && self.settings.keep_running {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+            if !self.told_tray {
+                self.told_tray = true;
+                if self.settings.notify {
+                    notify::show(
+                        "Tempo is still running",
+                        "It's in the system tray. Click the icon to open it, or right-click and choose Quit.",
+                    );
+                }
+            }
+        } else if self.anything_running() && !self.confirm_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+            self.show_window(ctx);
+        }
+    }
+
+    fn quit_prompt(&mut self, ctx: &egui::Context) {
+        if !self.confirm_quit {
+            return;
+        }
+        let mut quit = false;
+        let modal = egui::Modal::new(egui::Id::unique("quit_modal")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(egui::RichText::new("Quit Tempo?").size(18.0));
+            ui.add_space(6.0);
+            ui.label("Something is still running. Quitting stops it. Focus time you've put in is saved.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Quit Tempo").clicked() {
+                    quit = true;
+                }
+                if ui.button("Keep it open").clicked() {
+                    self.confirm_quit = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm_quit = false;
+        }
+        if quit {
+            self.confirm_quit = false;
+            self.run_command(ctx, Command::Quit);
+        }
     }
 
     /// Runs when the window closes: keep settings and any focus time in progress.
@@ -373,6 +630,8 @@ impl App {
 impl eframe::App for App {
     // Runs every frame even when the window is minimised, so timers keep time.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close(ctx);
+        self.drive_native(ctx);
         let mut notices = Vec::new();
         {
             let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
@@ -384,6 +643,13 @@ impl eframe::App for App {
                 sound::play(&self.settings);
             }
             alert::attention(ctx);
+            // A pop-up helps when you can't see the window: hidden, minimised
+            // or behind other apps.
+            let in_front = !self.hidden
+                && ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+            if self.settings.notify && !in_front {
+                notify::show("Tempo", &notices.join("\n"));
+            }
             self.stats.invalidate();
             self.banner = Some((notices.join("  "), Instant::now()));
         }
@@ -425,7 +691,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
-        self.handle_shortcuts(&ctx);
+        if self.desktop.recording.is_none() {
+            self.handle_shortcuts(&ctx);
+        }
+        self.quit_prompt(&ctx);
         if self.tab != Tab::Stats {
             self.stats.release();
         }
@@ -566,7 +835,7 @@ impl eframe::App for App {
                     }
                     Tab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds)
+                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds, &mut self.desktop)
                         });
                     }
                 }
@@ -579,6 +848,7 @@ impl eframe::App for App {
                 self.banner = Some((notices.join("  "), Instant::now()));
             }
         });
+
         let mut notices = Vec::new();
         let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
         self.pomodoro.recovery_box(ui.ctx(), &mut env);
@@ -587,7 +857,125 @@ impl eframe::App for App {
         }
         self.collect_note_requests();
         self.note_box(ui.ctx());
+
+        // The floating mini timer is its own small window.
+        let glance = self.glance();
+        let cmds = self.mini.show(&ctx, glance.as_ref(), self.settings.mini_on_top);
+        for c in cmds {
+            self.run_command(&ctx, c);
+        }
     }
+}
+
+/// Settings card for the desktop-integration features.
+fn desktop_card(ui: &mut egui::Ui, s: &mut Settings, d: &mut Desktop) {
+    ui::card(ui, "Desktop", |ui| {
+        // Background running
+        ui.add_enabled_ui(d.tray, |ui| {
+            ui.checkbox(&mut s.keep_running, "Keep running in the system tray when I close the window");
+        });
+        if !d.tray {
+            ui::dim(ui, "No system tray here, so closing the window quits (after asking, if a timer is running).");
+        }
+        ui.checkbox(&mut s.notify, "Show a desktop notification when a timer or session ends");
+        ui::dim(ui, "Only when Tempo isn't in front of you. Windows' own notification settings still apply.");
+        ui.add_space(6.0);
+
+        // Launch on startup
+        let mut on = d.startup.enabled;
+        if ui.checkbox(&mut on, "Start Tempo when I sign in").changed() {
+            d.message = startup::set(on, s.start_hidden).err();
+            d.startup = startup::state();
+        }
+        ui.add_enabled_ui(d.startup.enabled && d.tray, |ui| {
+            if ui.checkbox(&mut s.start_hidden, "…and start hidden in the tray").changed() {
+                d.message = startup::set(true, s.start_hidden).err();
+                d.startup = startup::state();
+            }
+        });
+        ui.add_space(6.0);
+
+        // Global shortcuts
+        ui.checkbox(&mut s.hotkeys_on, "Global keyboard shortcuts (work in any app)");
+        if let Some(e) = &d.hotkeys_unavailable {
+            ui.label(egui::RichText::new(format!("Shortcuts aren't available here: {e}")).color(ui::WARNING));
+        }
+        ui.add_enabled_ui(s.hotkeys_on, |ui| {
+            egui::Grid::new("hotkey_grid").num_columns(3).spacing([14.0, 8.0]).show(ui, |ui| {
+                for action in Action::ALL {
+                    let i = action.index();
+                    ui.label(action.label());
+                    let recording = d.recording == Some(i);
+                    let text = if recording { "Press the keys…".to_string() } else { s.hotkeys[i].clone() };
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([130.0, 24.0], egui::Button::new(text).selected(recording)).clicked() {
+                            d.recording = if recording { None } else { Some(i) };
+                            d.message = None;
+                        }
+                        if ui.small_button("Reset").on_hover_text("Back to the default").clicked() {
+                            s.hotkeys[i] = action.default_combo().to_string();
+                            d.recording = None;
+                            d.message = None;
+                        }
+                    });
+                    match &d.status[i] {
+                        hotkeys::Status::Active => {
+                            ui.label(egui::RichText::new("Active").color(ui::BREAK));
+                        }
+                        hotkeys::Status::Failed(e) => {
+                            ui.label(egui::RichText::new(crate::glance::clip(e, 60)).color(ui::DANGER))
+                                .on_hover_text(e);
+                        }
+                        hotkeys::Status::Off => {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        // Listen for the new combo while one button is waiting.
+        if let Some(i) = d.recording {
+            // Modifier keys arrive as key presses too (and can share a frame with
+            // the letter), so take the first press that is a usable key, or Esc.
+            let press = ui.input(|inp| {
+                inp.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        if *key == Key::Escape {
+                            Some(None)
+                        } else {
+                            Combo::from_press(*modifiers, *key).map(Some)
+                        }
+                    }
+                    _ => None,
+                })
+            });
+            match press {
+                Some(None) => d.recording = None,
+                Some(Some(combo)) => {
+                    let mut trial = s.hotkeys.clone();
+                    trial[i] = combo.to_string();
+                    // `problem` covers both an unusable combo and a duplicate.
+                    match hotkeys::problem(&trial, i) {
+                        None => {
+                            s.hotkeys = trial;
+                            d.recording = None;
+                            d.message = None;
+                        }
+                        Some(m) => d.message = Some(m),
+                    }
+                }
+                None => {}
+            }
+            ui.ctx().request_repaint();
+            ui::dim(ui, "Press the new keys, or Esc to cancel. Use at least two of Ctrl, Alt, Shift.");
+        }
+        if let Some(m) = &d.message {
+            ui.label(egui::RichText::new(m).color(ui::DANGER));
+        }
+        ui.add_space(6.0);
+        ui.checkbox(&mut s.mini_on_top, "Keep the mini timer above other windows");
+    });
 }
 
 fn settings_ui(
@@ -597,11 +985,13 @@ fn settings_ui(
     confirm_clear: &mut bool,
     stats: &mut StatsView,
     picker: &mut SoundPicker,
+    desktop: &mut Desktop,
 ) {
     if !picker.loaded {
         picker.refresh();
     }
     ui.add_space(8.0);
+    desktop_card(ui, s, desktop);
     ui::card(ui, "Pomodoro", |ui| {
     egui::Grid::new("pomo_settings").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
         for (label, value, range) in [
