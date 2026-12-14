@@ -1,7 +1,10 @@
 use crate::audio::Source;
 use crate::db::Db;
 use crate::sound::SoundKind;
-use crate::style::{ASCII_SIZES, Ascii, AsciiSet, COLORS, Look, Style};
+use crate::style::{
+    ASCII_SIZES, Ascii, AsciiSet, COLORS, Custom, Look, MAX_CUSTOM, MAX_PROFILES, Profile, Style, decode_palettes,
+    decode_profiles, encode_palettes, encode_profiles,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -23,12 +26,16 @@ pub struct Settings {
     pub dark_mode: bool,
     /// Sound-reactive ripple background (listens to the PC's audio while on).
     pub visualizer: bool,
-    /// Index into `style::COLORS`.
+    /// Index into `style::COLORS`, carrying on into `vis_palettes`.
     pub vis_color: usize,
     pub vis_look: Look,
     /// How bold the ripples are, 0 to 100.
     pub vis_strength: u32,
     pub vis_ascii: Ascii,
+    /// Colour pairs you made.
+    pub vis_palettes: Vec<Custom>,
+    /// Looks you saved.
+    pub vis_profiles: Vec<Profile>,
     /// React only to the apps in `vis_apps` instead of all sound.
     pub vis_only_apps: bool,
     /// Program names in lower case, such as `spotify.exe`.
@@ -69,6 +76,8 @@ impl Default for Settings {
             vis_look: Look::Glow,
             vis_strength: 60,
             vis_ascii: Ascii::default(),
+            vis_palettes: Vec::new(),
+            vis_profiles: Vec::new(),
             vis_only_apps: false,
             vis_apps: Vec::new(),
             world_clocks: vec![
@@ -96,9 +105,87 @@ impl Settings {
         }
     }
 
+    /// The chosen colour pair.
+    pub fn colors(&self) -> ([u8; 3], [u8; 3]) {
+        let custom = self.vis_color.checked_sub(COLORS.len()).and_then(|i| self.vis_palettes.get(i));
+        match custom {
+            Some(c) => (c.low, c.high),
+            None => {
+                let (_, low, high) = COLORS[self.vis_color.min(COLORS.len() - 1)];
+                (low, high)
+            }
+        }
+    }
+
+    /// Makes a new colour pair starting from the current one and picks it.
+    pub fn add_palette(&mut self) {
+        if self.vis_palettes.len() >= MAX_CUSTOM {
+            return;
+        }
+        let (low, high) = self.colors();
+        let name = (1..)
+            .map(|n| format!("Custom {n}"))
+            .find(|n| self.vis_palettes.iter().all(|p| &p.name != n))
+            .expect("there is always a free number");
+        self.vis_palettes.push(Custom { name, low, high });
+        self.vis_color = COLORS.len() + self.vis_palettes.len() - 1;
+    }
+
+    /// Removes the chosen custom pair.
+    pub fn delete_palette(&mut self) {
+        if let Some(i) = self.vis_color.checked_sub(COLORS.len()) {
+            if i < self.vis_palettes.len() {
+                self.vis_palettes.remove(i);
+                self.vis_color = Settings::default().vis_color;
+            }
+        }
+    }
+
+    /// The current look under a name.
+    pub fn profile(&self, name: String) -> Profile {
+        let (low, high) = self.colors();
+        Profile { name, look: self.vis_look, low, high, strength: self.vis_strength, ascii: self.vis_ascii }
+    }
+
+    /// True if this is what is on screen now.
+    pub fn matches(&self, p: &Profile) -> bool {
+        self.profile(p.name.clone()) == *p
+    }
+
+    /// Switches to a saved look, bringing its colours back if they were deleted.
+    pub fn apply_profile(&mut self, p: &Profile) {
+        let built_in = COLORS.iter().position(|(_, l, h)| (*l, *h) == (p.low, p.high));
+        let custom = || self.vis_palettes.iter().position(|c| (c.low, c.high) == (p.low, p.high));
+        self.vis_color = match built_in.or_else(|| custom().map(|i| COLORS.len() + i)) {
+            Some(i) => i,
+            None => {
+                self.add_palette();
+                if let Some(c) = self.vis_color.checked_sub(COLORS.len()).and_then(|i| self.vis_palettes.get_mut(i)) {
+                    (c.low, c.high) = (p.low, p.high);
+                }
+                self.vis_color
+            }
+        };
+        self.vis_look = p.look;
+        self.vis_strength = p.strength;
+        self.vis_ascii = p.ascii;
+    }
+
+    /// Saves the current look, replacing one with the same name. Returns false
+    /// when there is no room for another.
+    pub fn save_profile(&mut self, name: String) -> bool {
+        let new = self.profile(name);
+        match self.vis_profiles.iter().position(|p| p.name == new.name) {
+            Some(i) => self.vis_profiles[i] = new,
+            None if self.vis_profiles.len() < MAX_PROFILES => self.vis_profiles.push(new),
+            None => return false,
+        }
+        true
+    }
+
     /// How the visualizer should draw.
     pub fn style(&self) -> Style {
-        let (_, low, high) = COLORS[self.vis_color.min(COLORS.len() - 1)];
+        let (low, high) = self.colors();
         Style {
             low,
             high,
@@ -130,7 +217,9 @@ impl Settings {
                     .collect()
             })
             .unwrap_or(d.world_clocks.clone());
+        let vis_palettes = db.get_setting("vis_palettes").map(|v| decode_palettes(&v)).unwrap_or_default();
         Self {
+            vis_profiles: db.get_setting("vis_profiles").map(|v| decode_profiles(&v)).unwrap_or_default(),
             focus_min: num("focus_min", d.focus_min),
             short_min: num("short_min", d.short_min),
             long_min: num("long_min", d.long_min),
@@ -177,8 +266,9 @@ impl Settings {
             vis_color: db
                 .get_setting("vis_color")
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|v| *v < COLORS.len())
+                .filter(|v| *v < COLORS.len() + vis_palettes.len())
                 .unwrap_or(d.vis_color),
+            vis_palettes,
             world_clocks,
             keep_running: flag("keep_running", d.keep_running),
             notify: flag("notify", d.notify),
@@ -208,6 +298,8 @@ impl Settings {
         db.set_setting("vis_color", &self.vis_color.to_string());
         db.set_setting("vis_look", self.vis_look.key());
         db.set_setting("vis_strength", &self.vis_strength.to_string());
+        db.set_setting("vis_palettes", &encode_palettes(&self.vis_palettes));
+        db.set_setting("vis_profiles", &encode_profiles(&self.vis_profiles));
         db.set_setting("vis_ascii_set", self.vis_ascii.set.name());
         db.set_setting("vis_ascii_size", &self.vis_ascii.size.to_string());
         db.set_setting("vis_ascii_columns", b(self.vis_ascii.columns));
@@ -241,6 +333,45 @@ fn load_hotkeys(saved: Option<String>) -> [String; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_looks_bring_back_everything() {
+        let db = Db::open_memory().unwrap();
+        let mut s = Settings::default();
+        s.add_palette();
+        s.vis_palettes[0].low = [9, 8, 7];
+        s.vis_look = Look::Circle;
+        s.vis_strength = 30;
+        assert!(s.save_profile("Mine".into()));
+        let mine = s.vis_profiles[0].clone();
+
+        // Delete the colours, change everything, then apply the profile.
+        s.delete_palette();
+        assert!(s.vis_palettes.is_empty());
+        s.vis_look = Look::Glow;
+        s.vis_strength = 90;
+        s.apply_profile(&mine);
+        assert!(s.matches(&mine));
+        assert_eq!(s.vis_palettes.len(), 1);
+        s.apply_profile(&mine);
+        assert_eq!(s.vis_palettes.len(), 1, "no duplicate colours");
+
+        s.save(&db);
+        assert_eq!(Settings::load(&db), s);
+    }
+
+    #[test]
+    fn saving_the_same_name_replaces_it() {
+        let mut s = Settings::default();
+        assert!(s.save_profile("A".into()));
+        s.vis_strength = 20;
+        assert!(s.save_profile("A".into()));
+        assert_eq!((s.vis_profiles.len(), s.vis_profiles[0].strength), (1, 20));
+        for i in 0..20 {
+            s.save_profile(format!("p{i}"));
+        }
+        assert_eq!(s.vis_profiles.len(), MAX_PROFILES);
+    }
 
     #[test]
     fn ripple_choices_survive_a_restart() {

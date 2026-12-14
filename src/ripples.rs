@@ -2,7 +2,7 @@
 
 use crate::apps::{self, AppInfo};
 use crate::settings::Settings;
-use crate::style::{ASCII_SIZES, AsciiSet, COLORS, Look};
+use crate::style::{ASCII_SIZES, AsciiSet, COLORS, Look, MAX_CUSTOM, built_in_profiles, clean_name, readable};
 use crate::ui;
 use crate::visualizer::{Status, Visualizer};
 use eframe::egui::{self, Color32, Key, Sense, vec2};
@@ -17,6 +17,9 @@ pub struct AppPicker {
     pending: Option<Receiver<Vec<AppInfo>>>,
     scanned: Option<Instant>,
     typed: String,
+    profile_name: String,
+    /// Why the last save didn't happen.
+    profile_problem: Option<&'static str>,
 }
 
 impl AppPicker {
@@ -148,6 +151,10 @@ pub fn ui(
         }
     });
 
+    ui::card(ui, "Profiles", |ui| {
+        profiles(ui, s, picker);
+    });
+
     ui::card(ui, "Look", |ui| {
         egui::Grid::new("ripple_look").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
             ui.label("Style");
@@ -183,21 +190,7 @@ pub fn ui(
             }
 
             ui.label("Colour");
-            ui.horizontal(|ui| {
-                for (i, (name, low, high)) in COLORS.iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    let rgb = |c: &[u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-                    let p = ui.painter();
-                    p.circle_filled(r.center(), 10.0, rgb(low));
-                    p.circle_filled(r.center() + vec2(3.0, -3.0), 5.0, rgb(high));
-                    if s.vis_color == i {
-                        p.circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()));
-                    }
-                    if resp.on_hover_text(*name).clicked() {
-                        s.vis_color = i;
-                    }
-                }
-            });
+            ui.vertical(|ui| colours(ui, s));
             ui.end_row();
 
             ui.label("Strength");
@@ -207,4 +200,105 @@ pub fn ui(
     });
 
     ui::dim(ui, "Only listens while switched on. Nothing is recorded; each moment of sound is reduced to a few numbers and discarded.");
+}
+
+/// The colour swatches, and the editor when one of your own is picked.
+fn colours(ui: &mut egui::Ui, s: &mut Settings) {
+    let mut pick = None;
+    ui.horizontal_wrapped(|ui| {
+        let own = s.vis_palettes.iter().map(|c| (c.name.as_str(), c.low, c.high));
+        for (i, (name, low, high)) in COLORS.into_iter().chain(own).enumerate() {
+            let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+            let p = ui.painter();
+            p.circle_filled(r.center(), 10.0, rgb(low));
+            p.circle_filled(r.center() + vec2(3.0, -3.0), 5.0, rgb(high));
+            if s.vis_color == i {
+                p.circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()));
+            }
+            if resp.on_hover_text(name).clicked() {
+                pick = Some(i);
+            }
+        }
+        if s.vis_palettes.len() < MAX_CUSTOM && ui.button("+").on_hover_text("Make your own").clicked() {
+            s.add_palette();
+        }
+    });
+    if let Some(i) = pick {
+        s.vis_color = i;
+    }
+    let dark = s.dark_mode;
+    let Some(own) = s.vis_color.checked_sub(COLORS.len()).and_then(|i| s.vis_palettes.get_mut(i)) else {
+        return;
+    };
+    let mut delete = false;
+    ui.horizontal(|ui| {
+        ui.color_edit_button_srgb(&mut own.low);
+        ui.label("low notes");
+        ui.color_edit_button_srgb(&mut own.high);
+        ui.label("high notes");
+        delete = ui.button("Delete").clicked();
+    });
+    if readable(own.low, dark) != own.low || readable(own.high, dark) != own.high {
+        let how = if dark { "lighter" } else { "darker" };
+        ui::dim(ui, &format!("Drawn a little {how} than picked, so it stays visible."));
+    }
+    if delete {
+        s.delete_palette();
+    }
+}
+
+/// Built-in and saved looks, and saving the current one.
+fn profiles(ui: &mut egui::Ui, s: &mut Settings, picker: &mut AppPicker) {
+    let mut apply = None;
+    let mut delete = None;
+    ui.horizontal_wrapped(|ui| {
+        for p in built_in_profiles() {
+            if ui.selectable_label(s.matches(&p), &p.name).clicked() {
+                apply = Some(p);
+            }
+        }
+        for (i, p) in s.vis_profiles.iter().enumerate() {
+            let button = ui.selectable_label(s.matches(p), &p.name).on_hover_text("Right-click to delete");
+            if button.clicked() {
+                apply = Some(p.clone());
+            }
+            button.context_menu(|ui| {
+                if ui.button("Delete").clicked() {
+                    delete = Some(i);
+                }
+            });
+        }
+    });
+    if let Some(p) = apply {
+        s.apply_profile(&p);
+    }
+    if let Some(i) = delete {
+        s.vis_profiles.remove(i);
+    }
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut picker.profile_name)
+                .hint_text("Name this look")
+                .desired_width(200.0),
+        );
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.button("Save current").clicked() || entered {
+            picker.profile_problem = match clean_name(&picker.profile_name) {
+                None => Some("Type a name first."),
+                Some(name) if built_in_profiles().iter().any(|p| p.name == name) => {
+                    Some("That name belongs to a built-in profile.")
+                }
+                Some(name) if s.save_profile(name.clone()) => {
+                    picker.profile_name.clear();
+                    None
+                }
+                Some(_) => Some("No room left. Right-click a saved profile to delete it."),
+            };
+        }
+    });
+    if let Some(problem) = picker.profile_problem {
+        ui.label(egui::RichText::new(problem).color(ui::WARNING));
+    }
+    ui::dim(ui, "A profile keeps the style, colours, strength and ASCII options.");
 }
