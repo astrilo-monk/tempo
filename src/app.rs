@@ -1,6 +1,6 @@
 use crate::apps::{self, AppInfo};
 use crate::clock::ClockView;
-use crate::db::Db;
+use crate::db::{Db, Session};
 use crate::pomodoro::Pomodoro;
 use crate::settings::Settings;
 use crate::sound::SoundKind;
@@ -11,7 +11,7 @@ use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
 use crate::visualizer::{self, Look, Status, Style, Visualizer};
 use crate::{alert, sound, ui};
-use crate::util::fmt_bytes;
+use crate::util::{fmt_bytes, fmt_total};
 use chrono::Local;
 use eframe::egui::{self, Color32, Key, Modifiers, Sense, vec2};
 use std::time::{Duration, Instant};
@@ -51,6 +51,25 @@ pub struct App {
     sounds: SoundPicker,
     visual: Visualizer,
     picker: AppPicker,
+    note: Option<NoteDraft>,
+}
+
+/// The "what did you get done?" box.
+struct NoteDraft {
+    id: i64,
+    title: String,
+    text: String,
+}
+
+impl NoteDraft {
+    fn new(s: &Session) -> Self {
+        let task = if s.label.is_empty() { &s.kind } else { &s.label };
+        Self {
+            id: s.id,
+            title: format!("{task}, {}", fmt_total(s.duration_secs)),
+            text: s.note.clone(),
+        }
+    }
 }
 
 /// State of the app list on the Ripples screen.
@@ -166,6 +185,7 @@ impl App {
             sounds: SoundPicker::default(),
             visual: Visualizer::default(),
             picker: AppPicker::default(),
+            note: None,
         }
     }
 
@@ -231,6 +251,52 @@ impl App {
             self.save_settings_now();
         }
         self.pomodoro.on_exit(&self.db);
+    }
+
+    /// Opens the note box for a session that just ended or one picked from history.
+    fn collect_note_requests(&mut self) {
+        if let Some(id) = self.pomodoro.take_note_request() {
+            self.stats.invalidate();
+            if self.settings.ask_note {
+                let found = self.db.sessions_since(0).into_iter().find(|s| s.id == id);
+                self.note = found.as_ref().map(NoteDraft::new);
+            }
+        }
+        if let Some(s) = self.stats.edit_note.take() {
+            self.note = Some(NoteDraft::new(&s));
+        }
+    }
+
+    /// A small window in the corner. It never blocks the timer.
+    fn note_box(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.note.as_mut() else { return };
+        let (mut save, mut close) = (false, false);
+        egui::Window::new("What did you get done?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui::dim(ui, &draft.title);
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.text)
+                        .hint_text("A line or two (optional)")
+                        .desired_rows(3)
+                        .char_limit(500)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    save = ui::primary_button(ui, true, "Save note", ui::ACCENT, vec2(90.0, 28.0)).clicked();
+                    close = ui.button("Skip").clicked();
+                });
+            });
+        if save {
+            self.db.set_note(draft.id, &draft.text);
+            self.stats.invalidate();
+        }
+        if save || close {
+            self.note = None;
+        }
     }
 
     fn ripple_style(&self) -> Style {
@@ -504,6 +570,8 @@ impl eframe::App for App {
                 self.banner = Some((notices.join("  "), Instant::now()));
             }
         });
+        self.collect_note_requests();
+        self.note_box(ui.ctx());
     }
 }
 
@@ -533,6 +601,7 @@ fn settings_ui(
         }
     });
     ui.checkbox(&mut s.auto_advance, "Start the next phase automatically");
+    ui.checkbox(&mut s.ask_note, "Offer a note when a focus session ends");
     });
 
     ui::card(ui, "General", |ui| {

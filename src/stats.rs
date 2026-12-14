@@ -1,5 +1,6 @@
 use crate::app::Env;
 use crate::db::Session;
+use crate::session::Outcome;
 use crate::ui;
 use crate::util::fmt_total;
 use chrono::{Duration as CDuration, Local, NaiveDate, TimeZone};
@@ -84,20 +85,26 @@ fn csv_field(s: &str) -> String {
 }
 
 pub fn to_csv(sessions: &[Session]) -> String {
-    let mut out = String::from("started_at,type,label,duration_seconds,completed\n");
-    for s in sessions {
-        let when = Local
-            .timestamp_opt(s.started_at, 0)
+    let mut out =
+        String::from("started_at,ended_at,type,label,duration_seconds,outcome,reason,note\n");
+    let when = |ts: i64| {
+        Local
+            .timestamp_opt(ts, 0)
             .single()
             .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    for s in sessions {
         out.push_str(&format!(
-            "{},{},{},{},{}\n",
-            when,
+            "{},{},{},{},{},{},{},{}\n",
+            when(s.started_at),
+            when(s.ended_at),
             s.kind,
             csv_field(&s.label),
             s.duration_secs,
-            s.completed
+            s.outcome.key(),
+            csv_field(&s.reason),
+            csv_field(&s.note)
         ));
     }
     out
@@ -113,7 +120,7 @@ enum Range {
 /// Everything the screen shows, worked out once and reused every frame until
 /// the filter, the data or the date changes.
 struct View {
-    key: (&'static str, Range, NaiveDate),
+    key: (&'static str, Range, NaiveDate, String),
     today_total: i64,
     total: i64,
     sessions: usize,
@@ -124,7 +131,14 @@ struct View {
     history: Vec<Session>,
 }
 
-fn compute(cache: &[Session], kind: &'static str, range: Range, today: NaiveDate) -> View {
+/// Whether a session's task, note or interruption reason mentions `query`
+/// (already lower case).
+pub fn matches(s: &Session, query: &str) -> bool {
+    query.is_empty()
+        || [&s.label, &s.note, &s.reason].iter().any(|t| t.to_lowercase().contains(query))
+}
+
+fn compute(cache: &[Session], kind: &'static str, range: Range, today: NaiveDate, query: &str) -> View {
     let of_kind = || cache.iter().filter(|s| kind == "all" || s.kind == kind);
     let (days, chart_days) = match range {
         Range::Week => (Some(7), 7),
@@ -143,7 +157,7 @@ fn compute(cache: &[Session], kind: &'static str, range: Range, today: NaiveDate
     let active_in_range = in_range().map(|s| day_of(s.started_at)).collect::<BTreeSet<_>>().len() as i64;
 
     View {
-        key: (kind, range, today),
+        key: (kind, range, today, query.to_string()),
         today_total,
         total,
         sessions: in_range().count(),
@@ -151,7 +165,7 @@ fn compute(cache: &[Session], kind: &'static str, range: Range, today: NaiveDate
         streak: streak(&active, today),
         chart: daily_totals(of_kind(), today, chart_days),
         labels: by_label(in_range()),
-        history: in_range().take(60).cloned().collect(),
+        history: in_range().filter(|s| matches(s, query)).take(60).cloned().collect(),
     }
 }
 
@@ -162,11 +176,14 @@ pub struct StatsView {
     cache: Option<Vec<Session>>,
     view: Option<View>,
     message: Option<String>,
+    search: String,
+    /// A session whose note was asked to be edited.
+    pub edit_note: Option<Session>,
 }
 
 impl Default for StatsView {
     fn default() -> Self {
-        Self { kind: "all", range: Range::Week, cache: None, view: None, message: None }
+        Self { kind: "all", range: Range::Week, cache: None, view: None, message: None, search: String::new(), edit_note: None }
     }
 }
 
@@ -202,10 +219,11 @@ impl StatsView {
             self.cache = Some(env.db.sessions_since(0));
             self.view = None;
         }
-        let key = (self.kind, self.range, today);
+        let query = self.search.trim().to_lowercase();
+        let key = (self.kind, self.range, today, query.clone());
         if self.view.as_ref().map(|v| v.key != key).unwrap_or(true) {
             let cache = self.cache.as_deref().unwrap_or(&[]);
-            self.view = Some(compute(cache, self.kind, self.range, today));
+            self.view = Some(compute(cache, self.kind, self.range, today, &query));
         }
         let Some(view) = self.view.as_ref() else { return };
 
@@ -268,42 +286,91 @@ impl StatsView {
                     .collect();
                 self.message = Some(export(&all));
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Search tasks and notes")
+                    .desired_width(200.0),
+            );
             if let Some(m) = &self.message {
                 ui::dim(ui, m);
             }
         });
         ui.add_space(4.0);
         if view.history.is_empty() {
-            ui::dim(ui, "Nothing logged yet. Finish a Pomodoro, timer, or saved stopwatch run and it shows up here.");
+            ui::dim(
+                ui,
+                if query.is_empty() {
+                    "Nothing logged yet. Finish a Pomodoro, timer, or saved stopwatch run and it shows up here."
+                } else {
+                    "No session matches that search."
+                },
+            );
         }
         let mut delete: Option<i64> = None;
-        egui::Grid::new("history").num_columns(6).spacing([18.0, 6.0]).striped(true).show(ui, |ui| {
-            for s in &view.history {
-                let when = Local
-                    .timestamp_opt(s.started_at, 0)
-                    .single()
-                    .map(|d| d.format("%a %-d %b, %H:%M").to_string())
-                    .unwrap_or_default();
-                ui.label(when);
-                ui.label(&s.kind);
-                ui.label(if s.label.is_empty() { "-" } else { &s.label });
-                ui.label(egui::RichText::new(fmt_total(s.duration_secs)).monospace());
-                if s.completed {
-                    ui.label("Completed");
-                } else {
-                    ui.label(egui::RichText::new("Stopped early").weak());
-                }
-                if ui.small_button("Delete").clicked() {
-                    delete = Some(s.id);
-                }
-                ui.end_row();
-            }
-        });
+        let mut edit: Option<Session> = None;
+        for s in &view.history {
+            session_row(ui, s, true, &mut edit, &mut delete);
+        }
+        if edit.is_some() {
+            self.edit_note = edit;
+        }
         if let Some(id) = delete {
             env.db.delete_session(id);
             self.invalidate();
         }
     }
+}
+
+pub fn clock_time(ts: i64, format: &str) -> String {
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format(format).to_string())
+        .unwrap_or_default()
+}
+
+/// One session in a list, with its note underneath.
+pub fn session_row(
+    ui: &mut Ui,
+    s: &Session,
+    with_date: bool,
+    edit: &mut Option<Session>,
+    delete: &mut Option<i64>,
+) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let from = clock_time(s.started_at, if with_date { "%a %-d %b, %H:%M" } else { "%H:%M" });
+                ui.label(format!("{from} to {}", clock_time(s.ended_at, "%H:%M")));
+                let task = if s.label.is_empty() { s.kind.as_str() } else { s.label.as_str() };
+                ui.add(egui::Label::new(egui::RichText::new(task).strong()).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Delete").clicked() {
+                        *delete = Some(s.id);
+                    }
+                    if ui.small_button(if s.note.is_empty() { "Add note" } else { "Edit note" }).clicked() {
+                        *edit = Some(s.clone());
+                    }
+                    let color = match s.outcome {
+                        Outcome::Completed => ui::BREAK,
+                        Outcome::Interrupted => ui::WARNING,
+                        _ => ui.visuals().weak_text_color(),
+                    };
+                    ui.label(egui::RichText::new(s.outcome.name()).color(color));
+                    ui.label(egui::RichText::new(fmt_total(s.duration_secs)).monospace());
+                });
+            });
+            if !s.reason.is_empty() {
+                ui::dim(ui, &format!("Interrupted by: {}", s.reason));
+            }
+            if !s.note.is_empty() {
+                ui.label(&s.note);
+            }
+        });
 }
 
 fn export(sessions: &[Session]) -> String {
@@ -404,7 +471,10 @@ mod tests {
             label: label.into(),
             started_at: 0,
             duration_secs: secs,
-            completed: true,
+            ended_at: 0,
+            outcome: Outcome::Completed,
+            reason: String::new(),
+            note: String::new(),
         };
         // newest first, as the database returns them
         let v = by_label(&[
@@ -428,7 +498,10 @@ mod tests {
             label: "say \"hi\", ok".into(),
             started_at: 0,
             duration_secs: 5,
-            completed: true,
+            ended_at: 0,
+            outcome: Outcome::Completed,
+            reason: String::new(),
+            note: String::new(),
         };
         let csv = to_csv(&[s]);
         assert!(csv.contains("\"say \"\"hi\"\", ok\""));
@@ -442,7 +515,7 @@ mod tests {
             .single()
             .unwrap()
             .timestamp();
-        let s = Session { id: 1, kind: "timer".into(), label: String::new(), started_at: ts, duration_secs: 90, completed: true };
+        let s = Session { id: 1, kind: "timer".into(), label: String::new(), started_at: ts, duration_secs: 90, ended_at: ts + 90, outcome: Outcome::Completed, reason: String::new(), note: String::new() };
         let t = daily_totals(&[s], today, 3);
         assert_eq!(t.len(), 3);
         assert_eq!(t[2], (today, 90));

@@ -1,3 +1,5 @@
+use crate::session::Outcome;
+use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
@@ -7,8 +9,25 @@ pub struct Session {
     pub kind: String,
     pub label: String,
     pub started_at: i64,
+    /// When it stopped. Pauses make this later than start plus duration.
+    pub ended_at: i64,
+    /// Time actually spent, pauses left out.
     pub duration_secs: i64,
-    pub completed: bool,
+    pub outcome: Outcome,
+    /// Why it was interrupted, if you said.
+    pub reason: String,
+    pub note: String,
+}
+
+/// A session about to be written to history.
+pub struct NewSession<'a> {
+    pub kind: &'a str,
+    pub label: &'a str,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub duration_secs: i64,
+    pub outcome: Outcome,
+    pub reason: &'a str,
 }
 
 pub struct Db {
@@ -74,7 +93,30 @@ impl Db {
                 value TEXT NOT NULL
             );",
         )?;
+        Self::upgrade(&conn)?;
         Ok(Self { conn, persistent: true })
+    }
+
+    /// Adds the columns newer versions need to an existing history file.
+    /// Nothing already stored is changed or removed.
+    fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
+        let mut have = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            have.extend(names.flatten());
+        }
+        for (name, decl) in [
+            ("ended_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("outcome", "TEXT NOT NULL DEFAULT ''"),
+            ("reason", "TEXT NOT NULL DEFAULT ''"),
+            ("note", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !have.iter().any(|h| h == name) {
+                conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {name} {decl}"))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn session_count(&self) -> i64 {
@@ -89,6 +131,7 @@ impl Db {
         let _ = self.conn.execute_batch("VACUUM;");
     }
 
+    /// Logs a timer or stopwatch run that has just ended.
     pub fn log_session(
         &self,
         kind: &str,
@@ -96,21 +139,54 @@ impl Db {
         started_at: i64,
         duration_secs: i64,
         completed: bool,
-    ) {
-        if duration_secs <= 0 {
-            return;
+    ) -> Option<i64> {
+        self.record(&NewSession {
+            kind,
+            label,
+            started_at,
+            ended_at: Utc::now().timestamp(),
+            duration_secs,
+            outcome: if completed { Outcome::Completed } else { Outcome::Cancelled },
+            reason: "",
+        })
+    }
+
+    /// Writes a session and returns its id. Empty ones are ignored.
+    pub fn record(&self, s: &NewSession) -> Option<i64> {
+        if s.duration_secs <= 0 {
+            return None;
         }
-        let _ = self.conn.execute(
-            "INSERT INTO sessions (kind, label, started_at, duration_secs, completed)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![kind, label.trim(), started_at, duration_secs, completed as i64],
-        );
+        self.conn
+            .execute(
+                "INSERT INTO sessions
+                    (kind, label, started_at, ended_at, duration_secs, completed, outcome, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    s.kind,
+                    s.label.trim(),
+                    s.started_at,
+                    s.ended_at,
+                    s.duration_secs,
+                    (s.outcome == Outcome::Completed) as i64,
+                    s.outcome.key(),
+                    s.reason.trim()
+                ],
+            )
+            .ok()?;
+        Some(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_note(&self, id: i64, note: &str) {
+        let _ = self
+            .conn
+            .execute("UPDATE sessions SET note = ?2 WHERE id = ?1", params![id, note.trim()]);
     }
 
     pub fn sessions_since(&self, since: i64) -> Vec<Session> {
         let mut out = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, kind, label, started_at, duration_secs, completed
+            "SELECT id, kind, label, started_at, duration_secs, completed,
+                    ended_at, outcome, reason, note
              FROM sessions WHERE started_at >= ?1 ORDER BY started_at DESC",
         ) {
             if let Ok(rows) = stmt.query_map(params![since], |r| {
@@ -120,7 +196,14 @@ impl Db {
                     label: r.get(2)?,
                     started_at: r.get(3)?,
                     duration_secs: r.get(4)?,
-                    completed: r.get::<_, i64>(5)? != 0,
+                    ended_at: match r.get::<_, i64>(6)? {
+                        // Rows from older versions didn't store it.
+                        0 => r.get::<_, i64>(3)? + r.get::<_, i64>(4)?,
+                        t => t,
+                    },
+                    outcome: Outcome::from_db(&r.get::<_, String>(7)?, r.get::<_, i64>(5)? != 0),
+                    reason: r.get(8)?,
+                    note: r.get(9)?,
                 })
             }) {
                 out.extend(rows.flatten());
@@ -182,6 +265,44 @@ mod tests {
         assert_eq!(s[0].label, "Study");
         db.delete_session(s[0].id);
         assert!(db.sessions_since(0).is_empty());
+    }
+
+    #[test]
+    fn outcome_reason_and_note_are_kept() {
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .record(&NewSession {
+                kind: "pomodoro",
+                label: "Maths",
+                started_at: 100,
+                ended_at: 900,
+                duration_secs: 600,
+                outcome: Outcome::Interrupted,
+                reason: " phone call ",
+            })
+            .unwrap();
+        db.set_note(id, "finished chapter 2");
+        let s = &db.sessions_since(0)[0];
+        assert_eq!((s.outcome, s.ended_at), (Outcome::Interrupted, 900));
+        assert_eq!((s.reason.as_str(), s.note.as_str()), ("phone call", "finished chapter 2"));
+    }
+
+    #[test]
+    fn history_from_an_older_version_is_upgraded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO sessions (kind, label, started_at, duration_secs, completed)
+                VALUES ('pomodoro', 'Old', 1000, 1500, 1), ('pomodoro', 'Older', 10, 300, 0);",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let s = db.sessions_since(0);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].outcome, s[0].ended_at), (Outcome::Completed, 2500));
+        assert_eq!(s[1].outcome, Outcome::Cancelled);
     }
 
     #[test]

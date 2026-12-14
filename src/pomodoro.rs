@@ -1,5 +1,6 @@
 use crate::app::Env;
-use crate::db::Db;
+use crate::db::{Db, NewSession};
+use crate::session::Outcome;
 use crate::settings::Settings;
 use crate::ui;
 use crate::util::{fmt_countdown, until_next_second};
@@ -59,6 +60,24 @@ fn phase_len(phase: Phase, s: &Settings) -> Duration {
     Duration::from_secs(mins as u64 * 60)
 }
 
+/// How the current phase is being left.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// The countdown reached zero.
+    RanOut,
+    /// Finish was pressed: the work is done.
+    Finished,
+    /// Skipped before starting, or a break cut short.
+    Skipped,
+}
+
+/// The "I was interrupted" box.
+struct Interrupt {
+    reason: String,
+    was_running: bool,
+    fresh: bool,
+}
+
 /// Duration presets: (name, focus, short break, long break) in minutes.
 const PRESETS: [(&str, u32, u32, u32); 3] = [
     ("Classic 25/5", 25, 5, 15),
@@ -76,6 +95,9 @@ pub struct Pomodoro {
     started_unix: i64,
     recent: Vec<String>,
     recent_dirty: bool,
+    interrupting: Option<Interrupt>,
+    /// A session that has just ended and could use a note.
+    note_for: Option<i64>,
 }
 
 impl Pomodoro {
@@ -91,11 +113,18 @@ impl Pomodoro {
             started_unix: 0,
             recent: Vec::new(),
             recent_dirty: true,
+            interrupting: None,
+            note_for: None,
         }
     }
 
     pub fn running(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// The session waiting for a note, if one has just ended.
+    pub fn take_note_request(&mut self) -> Option<i64> {
+        self.note_for.take()
     }
 
     fn remaining(&self) -> Duration {
@@ -138,22 +167,48 @@ impl Pomodoro {
         }
     }
 
-    /// Logs a focus session that did not finish, if it ran for a minute or more.
-    fn log_partial(&self, db: &Db) {
-        if self.phase == Phase::Focus && self.elapsed() >= MIN_COUNTED {
-            db.log_session(
-                "pomodoro",
-                &self.label,
-                self.started_unix,
-                self.elapsed().as_secs() as i64,
-                false,
-            );
+    /// Writes the current focus session to history. Very short runs are left
+    /// out, except interruptions, which are worth knowing about.
+    fn log(&self, db: &Db, outcome: Outcome, reason: &str) -> Option<i64> {
+        let elapsed = self.elapsed();
+        let least = match outcome {
+            Outcome::Interrupted => Duration::from_secs(1),
+            _ => MIN_COUNTED,
+        };
+        if self.phase != Phase::Focus || (elapsed < least && elapsed < self.total) {
+            return None;
         }
+        db.record(&NewSession {
+            kind: "pomodoro",
+            label: &self.label,
+            started_at: self.started_unix,
+            ended_at: Utc::now().timestamp(),
+            duration_secs: elapsed.as_secs() as i64,
+            outcome,
+            reason,
+        })
     }
 
     /// Called when the app closes: keeps the focus time you already put in.
     pub fn on_exit(&self, db: &Db) {
-        self.log_partial(db);
+        self.log(db, Outcome::Abandoned, "");
+    }
+
+    /// Gives up on the current phase and puts it back to the start.
+    fn cancel(&mut self, env: &mut Env) {
+        self.log(env.db, Outcome::Cancelled, "");
+        self.reset(env.settings);
+    }
+
+    fn reset(&mut self, s: &Settings) {
+        self.recent_dirty = true;
+        self.interrupting = None;
+        self.enter(self.phase, s, false);
+    }
+
+    fn interrupt(&mut self, env: &mut Env, reason: &str) {
+        self.note_for = self.log(env.db, Outcome::Interrupted, reason);
+        self.reset(env.settings);
     }
 
     /// Start or pause (the keyboard shortcut). Won't start a focus session
@@ -182,29 +237,20 @@ impl Pomodoro {
         Some(format!("{} · {}", fmt_countdown(self.remaining()), what))
     }
 
-    fn finish(&mut self, env: &mut Env, completed: bool) {
+    fn finish(&mut self, env: &mut Env, how: End) {
         let s = env.settings;
-        if self.phase == Phase::Focus {
-            if completed {
-                env.db.log_session(
-                    "pomodoro",
-                    &self.label,
-                    self.started_unix,
-                    self.total.as_secs() as i64,
-                    true,
-                );
-            } else {
-                self.log_partial(env.db);
-            }
+        let was = self.phase;
+        let done = how != End::Skipped;
+        if done {
+            self.note_for = self.log(env.db, Outcome::Completed, "");
         }
         self.recent_dirty = true;
-        let was = self.phase;
-        let counted = counts_as_session(was, completed, self.elapsed());
+        self.interrupting = None;
+        let counted = done && counts_as_session(was, how == End::RanOut, self.elapsed());
         let (next, cycle) = next_phase(was, self.cycle, s.sessions_before_long, counted);
         self.cycle = cycle;
-        let run = completed && s.auto_advance;
-        self.enter(next, s, run);
-        if completed {
+        self.enter(next, s, done && s.auto_advance);
+        if how == End::RanOut {
             env.notices.push(match was {
                 Phase::Focus => format!("Focus session done. Up next: {}.", next.name().to_lowercase()),
                 _ => "Break over. Ready to focus.".to_string(),
@@ -215,7 +261,7 @@ impl Pomodoro {
     pub fn tick(&mut self, env: &mut Env) {
         if let Some(d) = self.deadline {
             if Instant::now() >= d {
-                self.finish(env, true);
+                self.finish(env, End::RanOut);
             }
         } else if self.untouched() && self.total != phase_len(self.phase, env.settings) {
             // Picked up a changed duration from Settings.
@@ -302,30 +348,70 @@ impl Pomodoro {
         ui.add_space(6.0);
 
         // 4. Controls
-        let controls_w = ui::row_width(ui, 3, 90.0);
-        ui::centered_block(ui, controls_w, |ui| {
-            ui.horizontal(|ui| {
-                let main = if self.running() { "Pause" } else { "Start" };
-                let can_press = self.running() || !needs_task;
-                if ui::primary_button(ui, can_press, main, color, egui::vec2(90.0, 32.0)).clicked()
-                {
-                    if self.running() {
-                        self.pause();
-                    } else {
-                        self.start();
+        if session_started {
+            let w = ui::row_width(ui, 4, 90.0);
+            ui::centered_block(ui, w, |ui| {
+                ui.horizontal(|ui| {
+                    let main = if self.running() { "Pause" } else { "Resume" };
+                    if ui::primary_button(ui, true, main, color, egui::vec2(90.0, 32.0)).clicked() {
+                        if self.running() {
+                            self.pause();
+                        } else {
+                            self.start();
+                        }
                     }
-                }
-                if ui.add_sized([90.0, 32.0], egui::Button::new("Skip")).clicked() {
-                    self.finish(env, false);
-                }
-                if ui.add_sized([90.0, 32.0], egui::Button::new("Reset")).clicked() {
-                    self.log_partial(env.db);
-                    self.recent_dirty = true;
-                    let p = self.phase;
-                    self.enter(p, env.settings, false);
-                }
+                    let size = [90.0, 32.0];
+                    if ui
+                        .add_sized(size, egui::Button::new("Finish"))
+                        .on_hover_text("The work is done: save it as completed")
+                        .clicked()
+                    {
+                        self.finish(env, End::Finished);
+                    }
+                    if ui
+                        .add_sized(size, egui::Button::new("Interrupted"))
+                        .on_hover_text("Something pulled you away")
+                        .clicked()
+                    {
+                        self.interrupting = Some(Interrupt {
+                            reason: String::new(),
+                            was_running: self.running(),
+                            fresh: true,
+                        });
+                        self.pause();
+                    }
+                    if ui
+                        .add_sized(size, egui::Button::new("Cancel"))
+                        .on_hover_text("Give up on this session")
+                        .clicked()
+                    {
+                        self.cancel(env);
+                    }
+                });
             });
-        });
+        } else {
+            let controls_w = ui::row_width(ui, 3, 90.0);
+            ui::centered_block(ui, controls_w, |ui| {
+                ui.horizontal(|ui| {
+                    let main = if self.running() { "Pause" } else { "Start" };
+                    let can_press = self.running() || !needs_task;
+                    if ui::primary_button(ui, can_press, main, color, egui::vec2(90.0, 32.0)).clicked() {
+                        if self.running() {
+                            self.pause();
+                        } else {
+                            self.start();
+                        }
+                    }
+                    if ui.add_sized([90.0, 32.0], egui::Button::new("Skip")).clicked() {
+                        self.finish(env, End::Skipped);
+                    }
+                    if ui.add_sized([90.0, 32.0], egui::Button::new("Reset")).clicked() {
+                        self.reset(env.settings);
+                    }
+                });
+            });
+        }
+        self.interrupt_box(ui, env);
         if needs_task && !self.running() {
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -375,6 +461,45 @@ impl Pomodoro {
     }
 }
 
+impl Pomodoro {
+    fn interrupt_box(&mut self, ui: &mut Ui, env: &mut Env) {
+        let Some(draft) = self.interrupting.as_mut() else { return };
+        let ctx = ui.ctx().clone();
+        let (mut save, mut back) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("interrupted")).show(&ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(egui::RichText::new("Session interrupted").size(18.0));
+            ui.add_space(6.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut draft.reason)
+                    .hint_text("What happened? (optional)")
+                    .char_limit(80)
+                    .desired_width(f32::INFINITY),
+            );
+            if draft.fresh {
+                field.request_focus();
+                draft.fresh = false;
+            }
+            save = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save |= ui::primary_button(ui, true, "Save", ui::ACCENT, egui::vec2(90.0, 30.0)).clicked();
+                back = ui.button("Keep going").clicked();
+            });
+        });
+        if save {
+            let reason = draft.reason.clone();
+            self.interrupt(env, &reason);
+        } else if back || modal.should_close() {
+            let resume = draft.was_running;
+            self.interrupting = None;
+            if resume {
+                self.start();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +521,35 @@ mod tests {
         assert!(counts_as_session(Phase::Focus, false, secs(60)));
         assert!(!counts_as_session(Phase::Focus, false, secs(59)));
         assert!(!counts_as_session(Phase::Short, true, secs(300)));
+    }
+
+    fn started(minutes_done: u64) -> Pomodoro {
+        let mut p = Pomodoro::new(&Settings::default());
+        p.label = "Maths".into();
+        p.paused_left = p.total - Duration::from_secs(minutes_done * 60);
+        p
+    }
+
+    #[test]
+    fn each_way_of_ending_is_recorded() {
+        let db = Db::open_memory().unwrap();
+        let settings = Settings::default();
+        let mut notices = Vec::new();
+        let mut env = Env { db: &db, settings: &settings, notices: &mut notices };
+        started(10).finish(&mut env, End::Finished);
+        started(5).cancel(&mut env);
+        started(3).interrupt(&mut env, "door");
+        started(2).on_exit(&db);
+        let got: Vec<(Outcome, i64)> =
+            db.sessions_since(0).iter().map(|s| (s.outcome, s.duration_secs)).collect();
+        for want in [
+            (Outcome::Completed, 600),
+            (Outcome::Cancelled, 300),
+            (Outcome::Interrupted, 180),
+            (Outcome::Abandoned, 120),
+        ] {
+            assert!(got.contains(&want), "{want:?} missing from {got:?}");
+        }
     }
 
     #[test]
