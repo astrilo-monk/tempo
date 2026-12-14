@@ -15,11 +15,32 @@ A personal desktop app for Windows and Linux, written in Rust. It has a clock, t
 - Keyboard shortcuts: `Ctrl+1` to `Ctrl+6` switch screens, `Space` starts or pauses the Pomodoro or stopwatch, `L` takes a lap, `V` turns the sound ripples on or off.
 - **Sound ripples** (Windows): an optional background that follows the music playing on your PC. The wave's outline follows the sound's spectrum (low notes at the bottom, high notes at the top), bass sets its size, loudness sets how bright it is, and strong beats send rings spreading outwards, like a drop in water. On the Pomodoro screen it wraps around the timer ring. Draw it as a soft glow, lines or ASCII characters, in one of four colour pairs (Plasma, Acid, Glacier, Ultraviolet), and set how bold it is. Switch it on or off from the sidebar (or press `V`).
 - **Choose what the ripples follow**: all sound, or only the apps you tick on the Ripples screen (Spotify, ytm-rs, a browser and so on). If two ticked apps are playing, the one that started most recently wins. Following single apps needs Windows 10 version 2004 or newer. A browser counts as one app, so all of its tabs are heard. It listens only while switched on and records nothing.
+- **Runs in the background** (Windows): closing the window hides Tempo in the system tray instead of quitting, so timers keep running. Click the tray icon to bring it back; right-click for Show, Pause/Resume, Mini timer and Quit. The tooltip shows what is running. Turn this off in Settings, Desktop. Where there is no tray (Linux), closing the window asks before quitting something that is running.
+- **Global shortcuts**: start, pause, resume and reset from any app, even while Tempo is hidden. Change them in Settings, Desktop.
+- **Desktop notifications** when a timer or Pomodoro phase ends and Tempo isn't in front of you.
+- **Mini timer**: a small floating window with the remaining time, your task, and Pause/Resume and Cancel. Keep it above other windows, or hide it again with its x.
+- **Start with Windows**: optional, off by default, in Settings, Desktop. Can start hidden in the tray.
 - **Session outcomes**: a focus session ends as completed, cancelled, interrupted (with an optional reason) or abandoned. Add a note about what you got done, and search tasks, notes and reasons in Stats.
 - **Daily focus target and day review**: set your own target (none by default) and look back at any day: total focus time, outcomes, time per task and a timeline.
 - **Routines**: your own focus and break sequences, such as 50/10 three times, saved and run from the Pomodoro screen.
 - **Session recovery**: if Tempo is closed, crashes or the computer sleeps or restarts during a session, you choose whether to resume it, save it, correct the time or discard it. Time away is never counted by itself. This covers Pomodoro sessions and routines, not the Timer or Stopwatch.
 - Light on resources: it only redraws when something on screen changes, so a running timer uses almost no CPU.
+
+## Background, shortcuts and the mini timer
+
+| Shortcut (default) | What it does                                                                 |
+| ------------------ | ---------------------------------------------------------------------------- |
+| `Ctrl+Alt+P`       | Start, pause or resume whatever is running                                   |
+| `Ctrl+Alt+R`       | Cancel the running Pomodoro session (saved as cancelled) or reset the running timer; the stopwatch just pauses and keeps its time |
+| `Ctrl+Alt+T`       | Show or hide the Tempo window                                                |
+| `Ctrl+Alt+M`       | Show or hide the mini timer                                                  |
+
+- Change any of them in Settings, Desktop: click the shortcut, then press the new keys. A shortcut needs at least two of Ctrl, Alt and Shift, so it can't clash with typing or common Windows shortcuts. If another app already owns a combination, Settings says so next to it.
+- "Whatever is running" means a running Pomodoro first, then the timer that finishes first, then the stopwatch.
+- Starting a focus session with a shortcut still needs a task name: if there isn't one, Tempo opens on the Pomodoro screen and asks for it.
+- Notifications appear only when Tempo is hidden, minimised or behind other windows. They go through Windows' own notification system, so Focus Assist and your notification settings apply. On Linux they use `notify-send` if it is installed.
+- **Start with Windows** adds a per-user entry (no admin needed). Remove it any time by unticking the box, or in Task Manager's Startup tab. It starts Tempo with `--background`, which keeps the window hidden in the tray.
+- The mini timer remembers where you put it until you quit. Drag it from anywhere that isn't a button.
 
 ## Where your data lives
 
