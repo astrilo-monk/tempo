@@ -1,4 +1,5 @@
 use crate::app::Env;
+use crate::glance::{Glance, Tool};
 use crate::ui;
 use crate::util::fmt_stopwatch;
 use chrono::Utc;
@@ -27,6 +28,31 @@ impl Stopwatch {
 
     fn elapsed(&self) -> Duration {
         self.accumulated + self.running_since.map(|t| t.elapsed()).unwrap_or_default()
+    }
+
+    /// True once it has counted something, running or not.
+    pub fn has_time(&self) -> bool {
+        !self.elapsed().is_zero()
+    }
+
+    /// Pauses it if it is running. Keeps the time, so nothing is lost.
+    pub fn pause(&mut self) {
+        self.stop();
+    }
+
+    pub fn glance(&self) -> Option<Glance> {
+        if !self.running() && !self.has_time() {
+            return None;
+        }
+        Some(Glance {
+            tool: Tool::Stopwatch,
+            what: "Stopwatch".to_string(),
+            label: self.label.trim().to_string(),
+            time: fmt_stopwatch(self.elapsed()).chars().take_while(|c| *c != '.').collect(),
+            running: self.running(),
+            frac: 0.0,
+            color: crate::ui::ACCENT,
+        })
     }
 
     pub fn toggle(&mut self) {
@@ -142,5 +168,24 @@ impl Stopwatch {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pausing_keeps_the_time() {
+        let mut w = Stopwatch::default();
+        assert!(w.glance().is_none());
+        w.toggle();
+        std::thread::sleep(Duration::from_millis(30));
+        w.pause();
+        let g = w.glance().unwrap();
+        assert!(!g.running);
+        assert!(w.has_time());
+        w.pause(); // harmless when already paused
+        assert!(w.glance().is_some());
     }
 }
