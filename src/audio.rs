@@ -54,6 +54,8 @@ pub struct Shared {
     treble: AtomicU32,
     level: AtomicU32,
     loud: AtomicBool,
+    /// Nothing is on screen, so don't analyse.
+    paused: AtomicBool,
     spectrum: [AtomicU32; SPECTRUM],
     /// The chosen app being followed.
     following: Mutex<Option<String>>,
@@ -88,6 +90,17 @@ impl Shared {
             level: load(&self.level),
             spectrum: std::array::from_fn(|i| load(&self.spectrum[i])),
         }
+    }
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Relaxed) != paused && paused {
+            for a in [&self.bass, &self.mids, &self.treble, &self.level].into_iter().chain(&self.spectrum) {
+                store(a, 0.0);
+            }
+            self.loud.store(false, Relaxed);
+        }
+    }
+    pub fn paused(&self) -> bool {
+        self.paused.load(Relaxed)
     }
     pub fn following(&self) -> Option<String> {
         self.following.lock().ok().and_then(|f| f.clone())
@@ -372,8 +385,16 @@ pub struct Sink {
 }
 
 impl Sink {
+    /// True while the sound doesn't need analysing.
+    pub fn paused(&self) -> bool {
+        self.shared.paused()
+    }
+
     pub fn publish(&self, f: Frame) {
         let s = &self.shared;
+        if s.paused() {
+            return;
+        }
         store(&s.bass, f.features.bass);
         store(&s.mids, f.features.mids);
         store(&s.treble, f.features.treble);
@@ -422,6 +443,8 @@ pub struct Capture {
     pub shared: Arc<Shared>,
     /// Sends new app choices. Closing it stops the thread.
     control: mpsc::Sender<Vec<String>>,
+    /// Reports whether listening started, until it has.
+    ready: Option<mpsc::Receiver<Result<(), String>>>,
 }
 
 impl Capture {
@@ -436,10 +459,19 @@ impl Capture {
             .stack_size(512 * 1024)
             .spawn(move || run(sink, source, control_rx, ready_tx))
             .map_err(|e| format!("Couldn't start the sound listener: {e}"))?;
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(4)) {
-            Ok(Ok(())) => Ok(Capture { shared, control }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("The sound listener didn't start.".into()),
+        Ok(Capture { shared, control, ready: Some(ready_rx) })
+    }
+
+    /// Why listening couldn't start, once that is known. Never waits.
+    pub fn failure(&mut self) -> Option<String> {
+        match self.ready.as_ref()?.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Ok(Ok(())) => {
+                self.ready = None;
+                None
+            }
+            Ok(Err(e)) => Some(e),
+            Err(mpsc::TryRecvError::Disconnected) => Some("The sound listener didn't start.".into()),
         }
     }
 
@@ -455,6 +487,7 @@ fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: 
         crate::apps::listen(sink, control, apps, ready);
         return;
     }
+    let ctx = sink.ctx.clone();
     match open_loopback(sink) {
         Ok(stream) => {
             let _ = ready.send(Ok(()));
@@ -464,6 +497,7 @@ fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: 
         }
         Err(e) => {
             let _ = ready.send(Err(e));
+            ctx.request_repaint();
         }
     }
 }
@@ -508,6 +542,9 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
+                if sink.paused() {
+                    return;
+                }
                 let mono = data.chunks(channels).map(|frame| {
                     frame.iter().map(|s| (*s).to_sample::<f32>()).sum::<f32>() / channels as f32
                 });
@@ -525,6 +562,7 @@ where
 fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: mpsc::Sender<Result<(), String>>) {
     if std::env::var_os("TEMPO_FAKE_AUDIO").is_none() {
         let _ = ready.send(Err("Sound-reactive visuals need Windows for now.".into()));
+        sink.ctx.request_repaint();
         return;
     }
     let _ = ready.send(Ok(()));
@@ -544,7 +582,9 @@ fn run(sink: Sink, source: Source, control: mpsc::Receiver<Vec<String>>, ready: 
             Err(mpsc::TryRecvError::Empty) => {}
         }
         sink.set_following(apps.first().map(String::as_str));
-        analyzer.process(drum_loop(t, HOP, sr), |f| sink.publish(f));
+        if !sink.paused() {
+            analyzer.process(drum_loop(t, HOP, sr), |f| sink.publish(f));
+        }
         t += HOP;
         n += 1;
         let due = std::time::Duration::from_secs_f64(n as f64 * HOP as f64 / sr as f64);

@@ -615,7 +615,12 @@ impl eframe::App for App {
             self.stats.invalidate();
             self.banner = Some((notices.join("  "), Instant::now()));
         }
-        self.visual.sync(self.settings.visualizer, &self.settings.source(), self.settings.vis_look, ctx);
+        let s = &self.settings;
+        self.visual.sync(s.visualizer, &s.source(), s.vis_look, s.vis_quality, ctx);
+        // No analysing or animating while there is nothing to see.
+        let window_shown = ctx.input(|i| i.viewport().visible()) != Some(false);
+        let on_this_screen = self.settings.vis_look != Look::Spectrum || self.shows_strip() || self.tab == Tab::Ripples;
+        self.visual.set_hidden(!window_shown || !on_this_screen);
         self.visual.tick();
         if let Some(name) = self.sounds.poll() {
             self.settings.sound_kind = SoundKind::Custom;

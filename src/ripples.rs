@@ -2,7 +2,7 @@
 
 use crate::apps::{self, AppInfo};
 use crate::settings::Settings;
-use crate::style::{ASCII_SIZES, AsciiSet, COLORS, Look, MAX_CUSTOM, built_in_profiles, clean_name, readable};
+use crate::style::{ASCII_SIZES, AsciiSet, COLORS, Look, MAX_CUSTOM, Quality, built_in_profiles, clean_name, readable};
 use crate::ui;
 use crate::visualizer::{Status, Visualizer};
 use eframe::egui::{self, Color32, Key, Sense, vec2};
@@ -195,6 +195,17 @@ pub fn ui(
 
             ui.label("Strength");
             ui.add(egui::Slider::new(&mut s.vis_strength, 10..=100).suffix("%"));
+            ui.end_row();
+
+            ui.label("Performance");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    for q in Quality::ALL {
+                        ui.selectable_value(&mut s.vis_quality, q, q.name()).on_hover_text(q.about());
+                    }
+                });
+                ui::dim(ui, s.vis_quality.about());
+            });
             ui.end_row();
         });
     });

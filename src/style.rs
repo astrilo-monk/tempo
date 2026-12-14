@@ -2,6 +2,7 @@
 //! itself is in `visualizer.rs`.
 
 use eframe::egui::Vec2;
+use std::time::Duration;
 
 /// Four neon colour pairs: low notes take the first, high notes the second.
 pub const COLORS: [(&str, [u8; 3], [u8; 3]); 4] = [
@@ -59,6 +60,45 @@ impl Look {
     }
     pub fn from_key(key: &str) -> Option<Look> {
         Look::ALL.into_iter().find(|l| l.key() == key)
+    }
+}
+
+/// How much work to spend on drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Quality {
+    #[default]
+    Smooth,
+    Balanced,
+    Saver,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Smooth, Quality::Balanced, Quality::Saver];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Quality::Smooth => "Smooth",
+            Quality::Balanced => "Balanced",
+            Quality::Saver => "Saver",
+        }
+    }
+    pub fn about(self) -> &'static str {
+        match self {
+            Quality::Smooth => "Up to 60 frames a second.",
+            Quality::Balanced => "Up to 30 frames a second.",
+            Quality::Saver => "About 15 frames a second with less detail. Uses the least CPU.",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Quality> {
+        Quality::ALL.into_iter().find(|q| q.name() == name)
+    }
+    /// The shortest time between two frames.
+    pub fn frame(self) -> Duration {
+        Duration::from_millis(match self {
+            Quality::Smooth => 16,
+            Quality::Balanced => 33,
+            Quality::Saver => 66,
+        })
     }
 }
 
@@ -130,12 +170,13 @@ pub struct Style {
     /// 0.0 (faint) to 1.0 (bold).
     pub strength: f32,
     pub ascii: Ascii,
+    pub quality: Quality,
 }
 
 impl Default for Style {
     fn default() -> Self {
         let (_, low, high) = COLORS[2];
-        Self { low, high, look: Look::Glow, dark: true, strength: 0.6, ascii: Ascii::default() }
+        Self { low, high, look: Look::Glow, dark: true, strength: 0.6, ascii: Ascii::default(), quality: Quality::Smooth }
     }
 }
 

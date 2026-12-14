@@ -15,7 +15,7 @@
 //! stops the animation settles and the window stops redrawing.
 
 use crate::audio::{Capture, Features, SPECTRUM, Source};
-use crate::style::{Ascii, Look, Style};
+use crate::style::{Ascii, Look, Quality, Style};
 use eframe::egui::epaint::{Mesh, PathStroke};
 use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Shape, Vec2};
 use std::f32::consts::{PI, TAU};
@@ -28,8 +28,9 @@ const RING_LIFE: f32 = 2.0;
 const MAX_DT: f32 = 0.1;
 /// Below this loudness (and with nothing moving) the animation is settled.
 const IDLE_LEVEL: f32 = 0.015;
-/// Redraw interval while animating. Motion is time-based, so the speed does not
-/// depend on this. ASCII moves in whole cells and needs fewer frames.
+/// Redraw intervals. Motion is time-based, so the speed does not depend on
+/// them; `Quality` can only make them longer. ASCII moves in whole cells and
+/// needs fewer frames.
 const FRAME_SMOOTH: Duration = Duration::from_millis(16);
 const FRAME_ASCII: Duration = Duration::from_millis(33);
 
@@ -86,6 +87,9 @@ pub struct Visualizer {
     /// What the listener was last asked for.
     source: Source,
     look: Look,
+    quality: Quality,
+    /// Nothing of it can be seen (window minimised, or a screen without it).
+    hidden: bool,
     seen_beats: u32,
     last_tick: Option<Instant>,
     /// The visualizer's own clock, in seconds.
@@ -158,7 +162,7 @@ fn soften(s: &[f32; SPECTRUM]) -> [f32; SPECTRUM] {
 
 impl Visualizer {
     /// Starts, stops or retunes listening to match the settings.
-    pub fn sync(&mut self, wanted: bool, source: &Source, look: Look, ctx: &egui::Context) {
+    pub fn sync(&mut self, wanted: bool, source: &Source, look: Look, quality: Quality, ctx: &egui::Context) {
         if !wanted {
             if self.capture.is_some() || self.error.is_some() || self.time > 0.0 {
                 *self = Self::default();
@@ -166,6 +170,7 @@ impl Visualizer {
             return;
         }
         self.look = look;
+        self.quality = quality;
         if *source != self.source {
             let both_apps = matches!((&self.source, source), (Source::Apps(_), Source::Apps(_)));
             match (&self.capture, source) {
@@ -180,14 +185,37 @@ impl Visualizer {
             self.capture = None;
             return;
         }
+        if let Some(e) = self.capture.as_mut().and_then(Capture::failure) {
+            self.capture = None;
+            self.error = Some(e);
+        }
         if self.capture.is_none() && self.error.is_none() {
             match Capture::start(ctx.clone(), source) {
                 Ok(c) => {
                     self.seen_beats = 0;
+                    c.shared.set_paused(self.hidden);
                     self.capture = Some(c);
                 }
                 Err(e) => self.error = Some(e),
             }
+        }
+    }
+
+    /// Stops analysing and animating while none of it can be seen.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden == self.hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if let Some(c) = &self.capture {
+            c.shared.set_paused(hidden);
+            self.seen_beats = c.shared.beat_seq();
+        }
+        if hidden {
+            (self.bass, self.mids, self.treble, self.level) = (0.0, 0.0, 0.0, 0.0);
+            (self.calm, self.impulse, self.spectrum) = (0.0, 0.0, [0.0; SPECTRUM]);
+            self.rings.clear();
+            self.last_tick = None;
         }
     }
 
@@ -198,6 +226,9 @@ impl Visualizer {
 
     /// Advances the animation by the time since the last call.
     pub fn tick(&mut self) {
+        if self.hidden {
+            return;
+        }
         let now = Instant::now();
         let dt = self.last_tick.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0);
         self.last_tick = Some(now);
@@ -284,7 +315,7 @@ impl Visualizer {
             Look::Ambient => FRAME_AMBIENT,
             _ => FRAME_SMOOTH,
         };
-        self.animating().then_some(frame)
+        (!self.hidden && self.animating()).then_some(frame.max(self.quality.frame()))
     }
 
     pub fn status(&self) -> Status {
@@ -350,10 +381,10 @@ impl Visualizer {
         let waves = self.waves(rect, anchor.map(|a| a.1));
         let short = rect.width().min(rect.height());
         match style.look {
-            Look::Glow => self.paint_glow(&painter, center, short, &palette, &waves),
-            Look::Lines => self.paint_lines(&painter, center, short, &palette, &waves),
+            Look::Glow => self.paint_glow(&painter, center, short, &palette, trim(&waves, style.quality), detail(style.quality)),
+            Look::Lines => self.paint_lines(&painter, center, short, &palette, trim(&waves, style.quality), detail(style.quality)),
             Look::Ascii if style.ascii.columns => self.paint_ascii_columns(&painter, rect, &palette, style.ascii),
-            Look::Ascii => self.paint_ascii(&painter, rect, center, &palette, &waves, style.ascii),
+            Look::Ascii => self.paint_ascii(&painter, rect, center, &palette, trim(&waves, style.quality), style.ascii),
             Look::Circle => self.paint_circle(&painter, center, short, anchor.map(|a| a.1), &palette),
             Look::Spectrum => self.paint_spectrum(&painter, rect, &palette),
             Look::Ambient => self.paint_ambient(&painter, center, short, &palette),
@@ -404,22 +435,24 @@ impl Visualizer {
         painter.add(Shape::mesh(mesh));
     }
 
-    fn paint_glow(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette, waves: &[Wave]) {
+    fn paint_glow(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette, waves: &[Wave], detail: usize) {
         let Some((main, rings)) = waves.split_last() else { return };
         for w in rings.iter().filter(|w| w.weight >= 0.01) {
             let a = w.weight;
-            let outline = self.outline(w, 96, short);
+            let outline = self.outline(w, 96 / detail, short);
             let deep = w.thickness * 1.8;
             Self::band(painter, center, &outline, &[(-deep, 0.0), (-6.0, 24.0 * a), (0.0, 56.0 * a), (6.0, 0.0)], palette);
             // A bright crest with a fainter one trailing, like water.
             Self::line(painter, center, &outline, 0.0, 1.3, palette, 115.0 * a);
-            Self::line(painter, center, &outline, -w.thickness * 0.9, 1.0, palette, 36.0 * a);
+            if detail == 1 {
+                Self::line(painter, center, &outline, -w.thickness * 0.9, 1.0, palette, 36.0 * a);
+            }
         }
         if main.weight < 0.01 {
             return;
         }
         let a = main.weight;
-        let outline = self.outline(main, 160, short);
+        let outline = self.outline(main, 160 / detail, short);
         let halo = main.thickness * 2.2 + 14.0 * self.impulse;
         Self::band(
             painter,
@@ -432,8 +465,8 @@ impl Visualizer {
         Self::line(painter, center, &outline, -10.0, 1.0, palette, 70.0 * a);
     }
 
-    fn paint_lines(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette, waves: &[Wave]) {
-        let last = waves.len() - 1;
+    fn paint_lines(&self, painter: &Painter, center: Pos2, short: f32, palette: &Palette, waves: &[Wave], detail: usize) {
+        let last = waves.len().saturating_sub(1);
         for (n, w) in waves.iter().enumerate() {
             if w.weight < 0.01 {
                 continue;
@@ -441,7 +474,7 @@ impl Visualizer {
             // The main wave (always last) gets more points and a soft glow;
             // the fading rings stay simple, which keeps drawing cheap.
             let main = n == last;
-            let outline = self.outline(w, if main { 160 } else { 90 }, short);
+            let outline = self.outline(w, if main { 160 } else { 90 } / detail, short);
             if main {
                 Self::line(painter, center, &outline, 0.0, 8.0, palette, 40.0 * w.weight);
             }
@@ -565,6 +598,17 @@ impl Visualizer {
     }
 }
 
+/// How many times fewer points to use along an outline.
+fn detail(quality: Quality) -> usize {
+    if quality == Quality::Saver { 2 } else { 1 }
+}
+
+/// In saver mode only the newest rings are drawn, with the main wave.
+fn trim(waves: &[Wave], quality: Quality) -> &[Wave] {
+    let keep = if quality == Quality::Saver { 4 } else { waves.len() };
+    &waves[waves.len().saturating_sub(keep)..]
+}
+
 /// The value of the spectrum at `at`, from 0 (lowest) to 1 (highest).
 fn sample(spectrum: &[f32; SPECTRUM], at: f32) -> f32 {
     let x = at.clamp(0.0, 1.0) * (SPECTRUM - 1) as f32;
@@ -638,7 +682,7 @@ mod tests {
     fn off_means_no_listener_and_no_animation() {
         let ctx = egui::Context::default();
         let mut v = Visualizer::default();
-        v.sync(false, &Source::Everything, Look::Glow, &ctx);
+        v.sync(false, &Source::Everything, Look::Glow, Quality::Smooth, &ctx);
         assert_eq!(v.status(), Status::Off);
         assert!(!v.animating());
         assert!(v.next_wake().is_none());
@@ -703,6 +747,24 @@ mod tests {
     }
 
     #[test]
+    fn hidden_means_no_redraws() {
+        let mut v = Visualizer::default();
+        v.update(0.016, loud(0.8), Some(1.0));
+        assert!(v.next_wake().is_some());
+        v.set_hidden(true);
+        assert!(v.next_wake().is_none() && !v.animating() && v.rings.is_empty());
+    }
+
+    #[test]
+    fn saver_mode_draws_less_often() {
+        let mut v = Visualizer::default();
+        v.update(0.016, loud(0.8), Some(1.0));
+        let smooth = v.next_wake().unwrap();
+        v.quality = Quality::Saver;
+        assert!(v.next_wake().unwrap() >= smooth * 4);
+    }
+
+    #[test]
     fn rings_spread_outwards_and_fade() {
         let mut v = Visualizer::default();
         v.update(0.016, loud(0.5), Some(0.5));
@@ -756,7 +818,7 @@ mod tests {
     fn no_ticked_apps_means_no_listener() {
         let ctx = egui::Context::default();
         let mut v = Visualizer::default();
-        v.sync(true, &Source::Apps(Vec::new()), Look::Glow, &ctx);
+        v.sync(true, &Source::Apps(Vec::new()), Look::Glow, Quality::Smooth, &ctx);
         assert_eq!(v.status(), Status::NoApps);
         assert!(!v.animating());
     }
@@ -786,7 +848,8 @@ mod tests {
                 for set in AsciiSet::ALL {
                     for columns in [false, true] {
                         let ascii = Ascii { set, size: 14, columns };
-                        let style = Style { look, dark: look != Look::Lines, strength: 1.0, ascii, ..Style::default() };
+                        let quality = if columns { Quality::Saver } else { Quality::Smooth };
+                        let style = Style { look, dark: look != Look::Lines, strength: 1.0, ascii, quality, ..Style::default() };
                         v.paint(ui.painter(), rect, style, None);
                         v.paint(ui.painter(), rect, style, Some((rect.center(), 100.0)));
                     }

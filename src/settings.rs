@@ -2,7 +2,7 @@ use crate::audio::Source;
 use crate::db::Db;
 use crate::sound::SoundKind;
 use crate::style::{
-    ASCII_SIZES, Ascii, AsciiSet, COLORS, Custom, Look, MAX_CUSTOM, MAX_PROFILES, Profile, Style, decode_palettes,
+    ASCII_SIZES, Ascii, AsciiSet, COLORS, Custom, Look, MAX_CUSTOM, MAX_PROFILES, Profile, Quality, Style, decode_palettes,
     decode_profiles, encode_palettes, encode_profiles,
 };
 
@@ -32,6 +32,7 @@ pub struct Settings {
     /// How bold the ripples are, 0 to 100.
     pub vis_strength: u32,
     pub vis_ascii: Ascii,
+    pub vis_quality: Quality,
     /// Colour pairs you made.
     pub vis_palettes: Vec<Custom>,
     /// Looks you saved.
@@ -76,6 +77,7 @@ impl Default for Settings {
             vis_look: Look::Glow,
             vis_strength: 60,
             vis_ascii: Ascii::default(),
+            vis_quality: Quality::Smooth,
             vis_palettes: Vec::new(),
             vis_profiles: Vec::new(),
             vis_only_apps: false,
@@ -193,6 +195,7 @@ impl Settings {
             dark: self.dark_mode,
             strength: self.vis_strength as f32 / 100.0,
             ascii: self.vis_ascii,
+            quality: self.vis_quality,
         }
     }
 
@@ -258,6 +261,7 @@ impl Settings {
                 size: num("vis_ascii_size", d.vis_ascii.size).clamp(*ASCII_SIZES.start(), *ASCII_SIZES.end()),
                 columns: flag("vis_ascii_columns", false),
             },
+            vis_quality: db.get_setting("vis_quality").and_then(|v| Quality::from_name(&v)).unwrap_or_default(),
             vis_only_apps: flag("vis_only_apps", d.vis_only_apps),
             vis_apps: db
                 .get_setting("vis_apps")
@@ -298,6 +302,7 @@ impl Settings {
         db.set_setting("vis_color", &self.vis_color.to_string());
         db.set_setting("vis_look", self.vis_look.key());
         db.set_setting("vis_strength", &self.vis_strength.to_string());
+        db.set_setting("vis_quality", self.vis_quality.name());
         db.set_setting("vis_palettes", &encode_palettes(&self.vis_palettes));
         db.set_setting("vis_profiles", &encode_profiles(&self.vis_profiles));
         db.set_setting("vis_ascii_set", self.vis_ascii.set.name());
@@ -381,6 +386,7 @@ mod tests {
         s.vis_apps = vec!["spotify.exe".into(), "youtube music.exe".into()];
         s.vis_look = Look::Ascii;
         s.vis_strength = 85;
+        s.vis_quality = Quality::Saver;
         s.vis_ascii = Ascii { set: AsciiSet::Blocks, size: 18, columns: true };
         s.save(&db);
         assert_eq!(Settings::load(&db), s);

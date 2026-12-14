@@ -440,7 +440,7 @@ mod win {
                     mix.resize(n, 0.0);
                 }
             }
-            if !mix.is_empty() {
+            if !mix.is_empty() && !sink.paused() {
                 last_fed = now;
                 analyzer.process(mix.iter().copied(), |f| sink.publish(f));
             }
