@@ -622,7 +622,9 @@ impl eframe::App for App {
         let s = &self.settings;
         self.visual.sync(s.visualizer, &s.source(), s.vis_look, s.vis_quality, ctx);
         // No analysing or animating while there is nothing to see.
-        let window_shown = ctx.input(|i| i.viewport().visible()) != Some(false);
+        // Hidden in the tray, minimised or otherwise not visible all count.
+        let window_shown = !self.hidden
+            && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         let on_this_screen = self.settings.vis_look != Look::Spectrum || self.shows_strip() || self.tab == Tab::Ripples;
         self.visual.set_hidden(!window_shown || !on_this_screen);
         self.visual.tick();
