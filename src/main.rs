@@ -6,6 +6,10 @@ mod apps;
 mod audio;
 mod clock;
 mod db;
+mod glance;
+mod hotkeys;
+mod mini;
+mod notify;
 mod pomodoro;
 mod recovery;
 mod review;
@@ -13,9 +17,12 @@ mod routine;
 mod session;
 mod settings;
 mod sound;
+mod startup;
 mod stats;
 mod stopwatch;
 mod timer;
+mod tray;
+mod update;
 mod ui;
 mod util;
 mod visualizer;
@@ -47,6 +54,9 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Started at sign-in: stay out of the way until the tray icon is clicked.
+    let background = std::env::args().any(|a| a == "--background");
+    let can_hide = cfg!(windows) || std::env::var_os("TEMPO_FAKE_TRAY").is_some();
     let db = db::Db::open_or_temporary();
     // Only one Tempo at a time looks after the open session, so a second window
     // never mistakes the first one's timer for a crashed one. The lock goes
@@ -60,6 +70,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Tempo")
+            .with_visible(!(background && can_hide))
             .with_inner_size([940.0, 640.0])
             .with_min_inner_size([760.0, 520.0])
             .with_icon(app_icon()),
@@ -69,7 +80,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Tempo",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::App::new(db, primary)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(db, &cc.egui_ctx, background, primary)))),
     )?;
     drop(lock);
     Ok(())

@@ -33,6 +33,22 @@ pub struct Settings {
     /// Program names in lower case, such as `spotify.exe`.
     pub vis_apps: Vec<String>,
     pub world_clocks: Vec<String>,
+    /// Closing the window keeps Tempo running in the tray (when there is a tray).
+    pub keep_running: bool,
+    /// Pop up a desktop notification when a timer or session ends.
+    pub notify: bool,
+    /// Global keyboard shortcuts on or off.
+    pub hotkeys_on: bool,
+    /// One shortcut per `hotkeys::Action`, as text like "Ctrl+Alt+P".
+    pub hotkeys: [String; 4],
+    /// Keep the mini timer above other windows.
+    pub mini_on_top: bool,
+    /// When Tempo starts with Windows, start out hidden in the tray.
+    pub start_hidden: bool,
+    /// Look for a newer version about once a week (off until you tick it).
+    pub update_check: bool,
+    /// Day number (days since 1 Jan 1 CE) of the last automatic check; 0 = never.
+    pub update_last: i64,
 }
 
 impl Default for Settings {
@@ -62,6 +78,14 @@ impl Default for Settings {
                 "America/New_York".into(),
                 "Asia/Tokyo".into(),
             ],
+            keep_running: true,
+            notify: true,
+            hotkeys_on: true,
+            hotkeys: crate::hotkeys::defaults(),
+            mini_on_top: true,
+            start_hidden: true,
+            update_check: false,
+            update_last: 0,
         }
     }
 }
@@ -139,6 +163,14 @@ impl Settings {
                 .filter(|v| *v < crate::visualizer::COLORS.len())
                 .unwrap_or(d.vis_color),
             world_clocks,
+            keep_running: flag("keep_running", d.keep_running),
+            notify: flag("notify", d.notify),
+            hotkeys_on: flag("hotkeys_on", d.hotkeys_on),
+            hotkeys: load_hotkeys(db.get_setting("hotkeys")),
+            mini_on_top: flag("mini_on_top", d.mini_on_top),
+            start_hidden: flag("start_hidden", d.start_hidden),
+            update_check: flag("update_check", d.update_check),
+            update_last: db.get_setting("update_last").and_then(|v| v.parse().ok()).unwrap_or(0),
         }
     }
 
@@ -164,7 +196,30 @@ impl Settings {
         db.set_setting("vis_only_apps", b(self.vis_only_apps));
         db.set_setting("vis_apps", &self.vis_apps.join("|"));
         db.set_setting("world_clocks", &self.world_clocks.join(","));
+        db.set_setting("keep_running", b(self.keep_running));
+        db.set_setting("notify", b(self.notify));
+        db.set_setting("hotkeys_on", b(self.hotkeys_on));
+        db.set_setting("hotkeys", &self.hotkeys.join("|"));
+        db.set_setting("mini_on_top", b(self.mini_on_top));
+        db.set_setting("start_hidden", b(self.start_hidden));
+        db.set_setting("update_check", b(self.update_check));
+        db.set_setting("update_last", &self.update_last.to_string());
     }
+}
+
+/// Reads the saved shortcuts; anything missing or unreadable falls back to the
+/// default for that action. Text that doesn't parse is kept as typed so the
+/// Settings page can point at it instead of silently changing it.
+fn load_hotkeys(saved: Option<String>) -> [String; 4] {
+    let mut out = crate::hotkeys::defaults();
+    if let Some(v) = saved {
+        for (slot, part) in out.iter_mut().zip(v.split('|')) {
+            if !part.trim().is_empty() {
+                *slot = part.trim().to_string();
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -182,5 +237,33 @@ mod tests {
         s.save(&db);
         assert_eq!(Settings::load(&db), s);
         assert_eq!(s.source(), Source::Apps(s.vis_apps.clone()));
+    }
+
+    #[test]
+    fn desktop_choices_survive_a_restart() {
+        let db = Db::open_memory().unwrap();
+        let mut s = Settings::load(&db);
+        // Defaults: tray and notifications on, shortcuts on.
+        assert!(s.keep_running && s.notify && s.hotkeys_on && s.mini_on_top && s.start_hidden);
+        assert!(!s.update_check, "update checks are opt-in");
+        s.update_check = true;
+        s.update_last = 739_000;
+        assert_eq!(s.hotkeys, crate::hotkeys::defaults());
+        s.keep_running = false;
+        s.notify = false;
+        s.hotkeys_on = false;
+        s.mini_on_top = false;
+        s.start_hidden = false;
+        s.hotkeys[2] = "Ctrl+Shift+F9".into();
+        s.save(&db);
+        assert_eq!(Settings::load(&db), s);
+    }
+
+    #[test]
+    fn partly_saved_shortcuts_fall_back_to_defaults() {
+        let got = load_hotkeys(Some("Ctrl+Alt+K||".into()));
+        let d = crate::hotkeys::defaults();
+        assert_eq!(got[0], "Ctrl+Alt+K");
+        assert_eq!(&got[1..], &d[1..]);
     }
 }
