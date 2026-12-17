@@ -2,6 +2,40 @@
 
 A personal desktop app for Windows and Linux, written in Rust. It has a clock, timers, a Pomodoro, and a stopwatch, and it keeps a history of what you did so you can see where your time goes.
 
+Everything stays on your computer and Tempo works fully offline. The only time it uses the network is the update check, which is off until you ask for it.
+
+## Install
+
+Download from the [Releases](../../releases) page. Each release has:
+
+| File                              | For                                                                |
+| --------------------------------- | ------------------------------------------------------------------ |
+| `Tempo-Setup-<version>.exe`       | **Windows, recommended.** A normal installer with a Start menu entry. |
+| `tempo.exe`                       | Windows, no install. Run it from anywhere.                          |
+| `tempo_<version>-1_amd64.deb`     | Debian, Ubuntu and similar.                                         |
+| `Tempo-<version>-x86_64.AppImage` | Any other Linux. Nothing to install.                                |
+| `SHA256SUMS.txt`                  | Checksums, if you want to verify a download.                        |
+
+Windows may warn about an unknown publisher because the files aren't code-signed: choose **More info**, then **Run anyway**.
+
+- **Windows installer:** installs just for you (no administrator password) into `%LOCALAPPDATA%\Programs\Tempo`, adds a Start menu entry and optionally a desktop shortcut.
+- **Debian and Ubuntu:** `sudo apt install ./tempo_<version>-1_amd64.deb`. Tempo then appears in your app menu.
+- **AppImage:** `chmod +x Tempo-*.AppImage`, then double-click it or run `./Tempo-*.AppImage`. It uses the system's OpenGL and xkbcommon libraries, which desktop Linux already has.
+
+Want to build it yourself? See [Build from source](#build-and-run-on-windows).
+
+## Updating and uninstalling
+
+**Updating.** Tempo never updates itself. Settings, About shows your version and has a **Check for updates** button that asks GitHub for the newest release and links you to it. An automatic weekly check is available but off until you tick it. To update, quit Tempo (right-click its tray icon, Quit), then install the new version over the old one: run the new installer on Windows, `apt install` the new `.deb` on Debian, or replace the AppImage file. Your history and settings are kept. [CHANGELOG.md](CHANGELOG.md) lists what changed and any upgrade notes.
+
+**Uninstalling.**
+
+- **Windows:** Settings, Apps, Installed apps, Tempo, Uninstall. This removes the program, its shortcuts and the "start with Windows" entry. It then asks whether to delete your history too, and the default answer is **No**.
+- **Debian and Ubuntu:** `sudo apt remove tempo`.
+- **AppImage:** delete the file.
+
+Your history is never deleted silently. It stays in the data folder (see [Where your data lives](#where-your-data-lives)) until you remove it yourself.
+
 ## Features
 
 - **Clock**: local time with 12h/24h toggle and world clocks (any IANA zone, e.g. `Asia/Kolkata`).
@@ -111,7 +145,7 @@ EOF
 
 Make sure `~/.local/bin` is on your `PATH`, or use the full path in `Exec=`.
 
-Differences on Linux: no completion sound (the chime is Windows-only), and whether the taskbar entry flashes depends on your desktop environment.
+Differences on Linux: no completion sound (the chime is Windows-only), and whether the taskbar entry flashes depends on your desktop environment. Desktop notifications need `notify-send` (package `libnotify-bin`) and update checks need `curl`; the `.deb` recommends both.
 
 ## Graphics backend
 
@@ -137,11 +171,19 @@ powershell -ExecutionPolicy Bypass -File scripts\measure.ps1 -Seconds 120
 
 ## Releasing a version
 
-People who just want the app can download `tempo.exe` from the repository's Releases page. To publish one:
+1. Set the new `version` in `Cargo.toml`.
+2. Add a `## <version>` section to `CHANGELOG.md`, with upgrade notes if anything needs them. The release notes are taken from it.
+3. Commit, then tag and push:
 
 ```
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
-GitHub builds the app and attaches `tempo.exe` (and a zip) to a new Release a few minutes later. Windows may show a "SmartScreen" warning for apps that aren't code-signed; choose "More info", then "Run anyway".
+GitHub builds everything a few minutes later and attaches it to a new Release: the Windows installer and `tempo.exe`, the `.deb`, the AppImage and the checksums. The release stops with an error if the tag doesn't match the version in `Cargo.toml` or the changelog section is missing.
+
+To build the packages yourself, run `cargo build --release` first, then:
+
+- `.deb`: `cargo install cargo-deb`, then `cargo deb --no-build`.
+- AppImage: `packaging/linux/build-appimage.sh` (needs [appimagetool](https://github.com/AppImage/appimagetool)).
+- Windows installer: `iscc /DAppVersion=<version> packaging\windows\tempo.iss` (needs [Inno Setup](https://jrsoftware.org/isinfo.php)).
