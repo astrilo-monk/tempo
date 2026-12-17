@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tempo
+GenericName=Clock and Timers
+Comment=Clock, timers, Pomodoro and stopwatch
+Exec=tempo
+Icon=tempo
+Terminal=false
+Categories=Utility;Clock;
+Keywords=timer;pomodoro;stopwatch;clock;focus;
