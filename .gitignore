@@ -1,2 +1,37 @@
+# Build output (installer, .deb and AppImage also land in /target)
 /target
 /target-kilo
+/dist
+
+# Your own Tempo data, in case you ever run from the repo folder
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Release files you build by hand
+*.exe
+*.msi
+*.deb
+*.AppImage
+*.zip
+SHA256SUMS.txt
+
+# Editors and OS clutter
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Leftovers from patching and merging
+*.orig
+*.rej
+*.patch
+*.diff
+
+# Logs and local secrets
+*.log
+.env
+.env.*
