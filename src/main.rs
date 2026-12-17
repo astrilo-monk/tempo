@@ -24,6 +24,7 @@ mod stopwatch;
 mod style;
 mod timer;
 mod tray;
+mod update;
 mod ui;
 mod util;
 mod visualizer;

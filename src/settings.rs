@@ -56,6 +56,10 @@ pub struct Settings {
     pub mini_on_top: bool,
     /// When Tempo starts with Windows, start out hidden in the tray.
     pub start_hidden: bool,
+    /// Look for a newer version about once a week (off until you tick it).
+    pub update_check: bool,
+    /// Day number (days since 1 Jan 1 CE) of the last automatic check; 0 = never.
+    pub update_last: i64,
 }
 
 impl Default for Settings {
@@ -96,6 +100,8 @@ impl Default for Settings {
             hotkeys: crate::hotkeys::defaults(),
             mini_on_top: true,
             start_hidden: true,
+            update_check: false,
+            update_last: 0,
         }
     }
 }
@@ -284,6 +290,8 @@ impl Settings {
             hotkeys: load_hotkeys(db.get_setting("hotkeys")),
             mini_on_top: flag("mini_on_top", d.mini_on_top),
             start_hidden: flag("start_hidden", d.start_hidden),
+            update_check: flag("update_check", d.update_check),
+            update_last: db.get_setting("update_last").and_then(|v| v.parse().ok()).unwrap_or(0),
         }
     }
 
@@ -322,6 +330,8 @@ impl Settings {
         db.set_setting("hotkeys", &self.hotkeys.join("|"));
         db.set_setting("mini_on_top", b(self.mini_on_top));
         db.set_setting("start_hidden", b(self.start_hidden));
+        db.set_setting("update_check", b(self.update_check));
+        db.set_setting("update_last", &self.update_last.to_string());
     }
 }
 
@@ -405,6 +415,9 @@ mod tests {
         let mut s = Settings::load(&db);
         // Defaults: tray and notifications on, shortcuts on.
         assert!(s.keep_running && s.notify && s.hotkeys_on && s.mini_on_top && s.start_hidden);
+        assert!(!s.update_check, "update checks are opt-in");
+        s.update_check = true;
+        s.update_last = 739_000;
         assert_eq!(s.hotkeys, crate::hotkeys::defaults());
         s.keep_running = false;
         s.notify = false;

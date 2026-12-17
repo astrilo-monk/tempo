@@ -16,6 +16,7 @@ use crate::stopwatch::Stopwatch;
 use crate::timer::Timers;
 use crate::style::Look;
 use crate::visualizer::{Status, Visualizer};
+use crate::update::{self, Updater};
 use crate::{alert, notify, sound, startup, ui};
 use crate::util::{fmt_bytes, fmt_total};
 use chrono::Local;
@@ -68,6 +69,7 @@ pub struct App {
     /// The window is hidden in the tray.
     hidden: bool,
     told_tray: bool,
+    updater: Updater,
     note: Option<NoteDraft>,
 }
 
@@ -194,6 +196,7 @@ impl App {
             confirm_quit: false,
             hidden,
             told_tray: false,
+            updater: Updater::new(),
             db,
             settings,
             tab: Tab::Pomodoro,
@@ -382,6 +385,28 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    /// Automatic update check (only if switched on, about weekly) and its result.
+    fn drive_updates(&mut self, ctx: &egui::Context) {
+        let today = i64::from(chrono::Datelike::num_days_from_ce(&Local::now().date_naive()));
+        if !self.updater.auto_done {
+            self.updater.auto_done = true;
+            if update::auto_due(self.settings.update_check, self.settings.update_last, today) {
+                self.settings.update_last = today;
+                self.save_settings_soon();
+                self.updater.check(ctx);
+            }
+        }
+        if self.updater.poll() && !self.updater.announced {
+            if let update::State::Available { version, .. } = &self.updater.state {
+                self.updater.announced = true;
+                self.banner = Some((
+                    format!("Tempo {version} is available. See Settings, About."),
+                    Instant::now(),
+                ));
+            }
+        }
     }
 
     /// Tray menu clicks and global shortcuts. Runs from `logic`, so it still
@@ -598,6 +623,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close(ctx);
         self.drive_native(ctx);
+        self.drive_updates(ctx);
         let mut notices = Vec::new();
         {
             let mut env = Env { db: &self.db, settings: &self.settings, notices: &mut notices };
@@ -822,7 +848,7 @@ impl eframe::App for App {
                     }
                     Tab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds, &mut self.desktop)
+                            settings_ui(ui, &mut s, env.db, &mut self.confirm_clear, &mut self.stats, &mut self.sounds, &mut self.desktop, &mut self.updater)
                         });
                     }
                 }
@@ -973,6 +999,7 @@ fn settings_ui(
     stats: &mut StatsView,
     picker: &mut SoundPicker,
     desktop: &mut Desktop,
+    updater: &mut Updater,
 ) {
     if !picker.loaded {
         picker.refresh();
@@ -1130,6 +1157,52 @@ fn settings_ui(
             ui.end_row();
         }
     });
+    });
+
+    about_card(ui, s, updater);
+}
+
+/// Version, release notes and update checks.
+fn about_card(ui: &mut egui::Ui, s: &mut Settings, updater: &mut Updater) {
+    ui::card(ui, "About", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Tempo {}", update::VERSION)).strong());
+            if ui.small_button("Release notes").on_hover_text("Opens the releases page in your browser").clicked() {
+                update::open_in_browser(&update::releases_page());
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let busy = updater.checking();
+            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                updater.check(ui.ctx());
+            }
+            match &updater.state {
+                update::State::Idle => {}
+                update::State::Checking => {
+                    ui.spinner();
+                    ui::dim(ui, "Checking…");
+                }
+                update::State::UpToDate => {
+                    ui.label(egui::RichText::new("You're up to date.").color(ui::BREAK));
+                }
+                update::State::Available { version, url } => {
+                    ui.label(egui::RichText::new(format!("Version {version} is available.")).color(ui::ACCENT));
+                    if ui.button("Open download page").clicked() {
+                        update::open_in_browser(url);
+                    }
+                }
+                update::State::Failed(e) => {
+                    ui.label(egui::RichText::new(e).color(ui::WARNING));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.checkbox(&mut s.update_check, "Also check automatically, about once a week");
+        ui::dim(
+            ui,
+            "Tempo works fully offline. It only contacts GitHub when you check (or weekly, if you tick the box), and never downloads or installs anything by itself.",
+        );
     });
 }
 
